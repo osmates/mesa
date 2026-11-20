@@ -1000,6 +1000,11 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
 
    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
                        sizeof(instance->driver_build_sha));
+   /* Workarounds change the generated shaders */
+   _mesa_blake3_update(&blake3_ctx, &pdev->settings.disabled_workarounds,
+                       sizeof(pdev->settings.disabled_workarounds));
+   _mesa_blake3_update(&blake3_ctx, &pdev->settings.wa21_widen_form,
+                       sizeof(pdev->settings.wa21_widen_form));
 
    _mesa_blake3_update(&blake3_ctx,
                        &instance->drirc.misc.position_always_invariant,
@@ -1134,6 +1139,9 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->gpu_capture_immediately =
          debug_get_bool_option("MESA_KK_GPU_CAPTURE_IMMEDIATELY", false);
    }
+
+   settings->wa21_widen_form =
+      !strcmp(debug_get_option("MESA_KK_WA21_FORM", ""), "widen");
 
    const char *list = debug_get_option("MESA_KK_DISABLE_WORKAROUNDS", "");
    const char *all_workarounds = "all";

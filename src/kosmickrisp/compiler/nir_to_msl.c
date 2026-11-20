@@ -2313,7 +2313,8 @@ msl_preprocess_nir(struct nir_shader *nir)
 }
 
 bool
-msl_optimize_nir(struct nir_shader *nir)
+msl_optimize_nir(struct nir_shader *nir, uint64_t disabled_workarounds,
+                 int32_t opaque_zero_root_offset)
 {
    bool progress;
    NIR_PASS(_, nir, nir_lower_int64);
@@ -2352,6 +2353,19 @@ msl_optimize_nir(struct nir_shader *nir)
     * the store. */
    NIR_PASS(_, nir, nir_opt_shrink_stores, false);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   /* KK_WORKAROUND_21: after the loop so nir_opt_algebraic cannot fold the
+    * mask (or the opaque-zero ixor) back. CSE merges subtrees widened for several users and DCE drops
+    * the 32-bit instructions that are no longer used.
+    */
+   if (!(disabled_workarounds & BITFIELD64_BIT(21))) {
+      bool widened = false;
+      NIR_PASS(widened, nir, msl_nir_widen_u2u64_shifts,
+               opaque_zero_root_offset);
+      if (widened) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    NIR_PASS(_, nir, msl_nir_lower_algebraic_late);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_trivialize_registers);

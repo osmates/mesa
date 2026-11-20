@@ -1121,7 +1121,12 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
 {
    NIR_PASS(_, nir, kk_nir_lower_poly);
 
-   msl_optimize_nir(nir);
+   /* KK_WORKAROUND_21 opaque zero: buffer 0 is the root descriptor table. */
+   msl_optimize_nir(nir, pdev->settings.disabled_workarounds,
+                    pdev->settings.wa21_widen_form
+                       ? -1
+                       : (int32_t)offsetof(struct kk_root_descriptor_table,
+                                           dynamic_buffers[0].zero));
    modify_nir_info(nir);
 
    struct nir_to_msl_options translate_options = {

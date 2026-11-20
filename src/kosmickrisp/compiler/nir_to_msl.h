@@ -30,7 +30,12 @@ char *nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options);
 
 /* Call this after all API-specific lowerings. It will bring the NIR out of SSA
  * at the end */
-bool msl_optimize_nir(struct nir_shader *nir);
+/* opaque_zero_root_offset: byte offset of a 32-bit word in buffer 0 that is
+ * always zero, used by KK_WORKAROUND_21's opaque-zero form; -1 selects the
+ * 64-bit widening form (shaders whose buffer 0 has no such word).
+ */
+bool msl_optimize_nir(struct nir_shader *nir, uint64_t disabled_workarounds,
+                      int32_t opaque_zero_root_offset);
 
 /* Call this before all API-speicific lowerings, it will */
 void msl_preprocess_nir(struct nir_shader *nir);

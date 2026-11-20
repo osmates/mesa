@@ -57,6 +57,8 @@ struct kk_env_settings {
    bool gpu_capture_immediately;
    const char *gpu_capture_dir;
    uint64_t disabled_workarounds;
+   /* MESA_KK_WA21_FORM=widen: KK_WORKAROUND_21 keeps the 64-bit widening form */
+   bool wa21_widen_form;
 };
 
 struct kk_physical_device {
