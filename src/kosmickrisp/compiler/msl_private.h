@@ -86,3 +86,7 @@ bool msl_def_is_texture(struct nir_to_msl_ctx *ctx, nir_def *def);
 void msl_nir_lower_subgroups(nir_shader *nir);
 
 bool msl_nir_lower_algebraic_late(nir_shader *shader);
+
+/* KK_WORKAROUND_21 */
+bool msl_nir_widen_u2u64_shifts(nir_shader *nir,
+                                int32_t opaque_zero_root_offset);

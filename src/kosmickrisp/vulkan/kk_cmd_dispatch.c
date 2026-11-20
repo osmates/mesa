@@ -27,7 +27,10 @@ kk_flush_compute_state(struct kk_cmd_buffer *cmd)
 
    if (desc->push_dirty)
       kk_cmd_buffer_flush_push_descriptors(cmd, desc);
-   if (desc->root_dirty)
+   /* Shaders may read buffer 0 even with nothing bound (KK_WORKAROUND_21's
+    * opaque zero), so always bind a root table.
+    */
+   if (desc->root_dirty || !desc->root.addr)
       kk_upload_descriptor_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
 
    if (desc->root.addr)
