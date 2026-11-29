@@ -75,6 +75,7 @@ struct wsi_device {
    bool has_import_memory_host;
    bool has_timeline_semaphore;
    bool has_host_query_reset;
+   bool has_dxgi_keyed_mutex;
 
    /** Whether the device uses 32bpp formats for 24bpp
     *
@@ -253,8 +254,12 @@ struct wsi_device {
    WSI_CB(GetPhysicalDeviceQueueFamilyProperties);
    WSI_CB(GetQueryPoolResults);
    WSI_CB(GetSemaphoreFdKHR);
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   WSI_CB(GetSemaphoreWin32HandleKHR);
+#endif
    WSI_CB(ResetFences);
    WSI_CB(QueueSubmit2);
+   WSI_CB(GetDeviceQueue);
    WSI_CB(SetDebugUtilsObjectNameEXT);
    WSI_CB(WaitForFences);
    WSI_CB(MapMemory);

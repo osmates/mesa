@@ -51,6 +51,9 @@ enum wsi_image_type {
    WSI_IMAGE_TYPE_METAL,
 };
 
+#define DXGI_MUTEX_KEY_VULKAN 0
+#define DXGI_MUTEX_KEY_D3D11  1
+
 struct wsi_base_image_params {
    enum wsi_image_type image_type;
 };
@@ -105,6 +108,12 @@ struct wsi_image_info {
     * or the scanned-out frame being flipped away from).
     */
    bool explicit_sync;
+
+   /**
+    * If set, the WSI backend and the WSI device support IDXGIKeyedMutex-based
+    * explicit synchronization. This requires VK_KHR_win32_keyed_mutex
+    */
+   bool dxgi_keyed_mutex;
 
    bool prime_use_linear_modifier;
 
