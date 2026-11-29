@@ -1194,7 +1194,7 @@ vn_physical_device_get_native_extensions(
    if (physical_dev->external_memory.renderer_handle_type) {
 #if DETECT_OS_WINDOWS
       exts->KHR_external_memory_win32 = true;
-      /* TODO: exts->KHR_win32_keyed_mutex = true */
+      exts->KHR_win32_keyed_mutex = physical_dev->instance->renderer->info.has_keyed_mutex;
 #else
       exts->KHR_external_memory_fd = true;
       exts->EXT_external_memory_dma_buf = true;
