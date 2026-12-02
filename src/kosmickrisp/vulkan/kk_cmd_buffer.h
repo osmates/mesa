@@ -429,7 +429,7 @@ kk_compile_depth_stencil_state(struct kk_device *device,
 void kk_meta_resolve_rendering(struct kk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
 
-struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size,
+struct kk_ptr kk_pool_alloc(struct kk_cmd_buffer *cmd, uint64_t size,
                             uint32_t alignment);
 
 struct kk_ptr kk_pool_upload(struct kk_cmd_buffer *cmd, const void *data,

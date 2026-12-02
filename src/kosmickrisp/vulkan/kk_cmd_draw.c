@@ -1376,8 +1376,8 @@ kk_upload_vertex_params(struct kk_cmd_buffer *cmd,
 
    if (!indirect) {
       uint32_t verts = data->grid.size.x, instances = data->grid.size.y;
-      unsigned vb_size =
-         poly_tcs_in_size(verts * instances, vs->info.outputs_written);
+      uint64_t vb_size = poly_tcs_in_size((uint64_t)verts * instances,
+                                          vs->info.outputs_written);
 
       /* Allocate if there are any outputs, or use the null sink to trap
        * reads if there aren't. Those reads are undefined but should not
@@ -1559,7 +1559,7 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
          params.count_buffer = kk_pool_alloc(cmd, count_size_B, 4).gpu;
 
       if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-         uint32_t size_B = gfx->gs.index_count * sizeof(uint32_t);
+         uint64_t size_B = (uint64_t)gfx->gs.index_count * sizeof(uint32_t);
          params.output_index_buffer = kk_pool_alloc(cmd, size_B, 4).gpu;
          gfx->gs.index.addr = params.output_index_buffer;
          gfx->gs.index.range = size_B;
