@@ -373,6 +373,10 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
          result |= MTL_STAGE_DISPATCH;
       } else if (stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) {
          result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX;
+      } else if (stage == VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT) {
+         /* Capture runs in the geometry emulation's dispatches, and the
+          * counters are read by them and by vertex fetch. */
+         result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX;
       } else if (stage == VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT) {
          result |= MTL_STAGE_DISPATCH;
       } else if (stage == VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT) {
