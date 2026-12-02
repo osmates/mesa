@@ -917,7 +917,7 @@ kk_cmd_buffer_alloc_bo(struct kk_cmd_buffer *cmd, struct kk_cmd_bo **bo_out)
 }
 
 struct kk_ptr
-kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
+kk_pool_alloc(struct kk_cmd_buffer *cmd, uint64_t size_B, uint32_t alignment_B)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_uploader *uploader = &cmd->uploader;
