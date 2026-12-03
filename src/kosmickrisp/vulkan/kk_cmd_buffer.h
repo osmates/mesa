@@ -43,6 +43,9 @@ struct kk_root_descriptor_table {
          float viewport_z_range[KK_MAX_VIEWPORTS * 2];
          bool emulate_depth_clamp;
          bool emulate_viewport_z;
+
+         /* Color attachments' residency shadow views by Metal slot, or 0 */
+         uint64_t color_residency[KK_MAX_RTS];
       } draw;
       struct {
          uint32_t base_group[3];
