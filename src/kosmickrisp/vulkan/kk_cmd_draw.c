@@ -1442,18 +1442,18 @@ kk_upload_tess_params(struct kk_cmd_buffer *cmd, struct poly_tess_params *out,
       unsigned in_patches = draw->grid.size.x / args.input_patch_size;
       unsigned unrolled_patches = in_patches * draw->grid.size.y;
 
-      uint32_t alloc = 0;
-      uint32_t tcs_out_offs = alloc;
-      alloc += unrolled_patches * args.tcs_stride_el * sizeof(uint32_t);
+      uint64_t alloc = 0;
+      uint64_t tcs_out_offs = alloc;
+      alloc += (uint64_t)unrolled_patches * args.tcs_stride_el * sizeof(uint32_t);
 
-      uint32_t patch_coord_offs = alloc;
+      uint64_t patch_coord_offs = alloc;
       alloc += unrolled_patches * sizeof(uint32_t);
 
-      uint32_t count_offs = alloc;
+      uint64_t count_offs = alloc;
       alloc += unrolled_patches * sizeof(uint32_t);
 
       /* Single API draw */
-      uint32_t draw_offs = alloc;
+      uint64_t draw_offs = alloc;
       alloc += draw_stride_B;
 
       struct kk_ptr ptr = kk_pool_alloc(cmd, alloc, 4);
