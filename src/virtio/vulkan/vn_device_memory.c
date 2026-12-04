@@ -157,6 +157,16 @@ vn_device_memory_import_handle(struct vn_device *dev,
 
    vn_ring_roundtrip(dev->primary_ring);
 
+   /* the renderer imports no more than the resource holds */
+   VkDeviceSize size = alloc_info->allocationSize;
+   if (bo->blob_size && size > bo->blob_size) {
+      vn_log(dev->instance,
+             "import of res %u: %" PRIu64 " bytes asked, the resource has %"
+             PRIu64,
+             bo->res_id, (uint64_t)size, (uint64_t)bo->blob_size);
+      size = bo->blob_size;
+   }
+
    const VkImportMemoryResourceInfoMESA import_memory_resource_info = {
       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA,
       .pNext = alloc_info->pNext,
@@ -165,7 +175,7 @@ vn_device_memory_import_handle(struct vn_device *dev,
    const VkMemoryAllocateInfo memory_allocate_info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &import_memory_resource_info,
-      .allocationSize = alloc_info->allocationSize,
+      .allocationSize = size,
       .memoryTypeIndex = alloc_info->memoryTypeIndex,
    };
 

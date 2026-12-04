@@ -28,6 +28,8 @@ struct vn_renderer_bo {
    /* for internal use only */
    size_t mmap_size;
    void *mmap_ptr;
+   /* the size of the blob resource where the backend knows it, else 0 */
+   VkDeviceSize blob_size;
 };
 
 /*

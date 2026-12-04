@@ -2199,6 +2199,10 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
             .refcount = VN_REFCOUNT_INIT(1),
             .res_id = res_info.info.res_id,
             .mmap_size = mmap_size,
+            .blob_size =
+               res_info.info.base.tag == VIRTIO_WDDM_ALLOCATE_BLOB_TAG
+                  ? res_info.info.base.blob.size
+                  : 0,
          },
          .alloc = alloc,
          .blob_flags = blob_flags,
@@ -2553,6 +2557,7 @@ virtgpu_bo_create_from_device_memory(
          .refcount = VN_REFCOUNT_INIT(1),
          .res_id = alloc_priv.create.res_id,
          .mmap_size = size,
+         .blob_size = real_size,
       },
       .alloc = alloc,
       .blob_flags = blob_flags,
