@@ -51,6 +51,9 @@ enum wsi_image_type {
    WSI_IMAGE_TYPE_METAL,
 };
 
+#define DXGI_MUTEX_KEY_VULKAN 0
+#define DXGI_MUTEX_KEY_D3D11  1
+
 struct wsi_base_image_params {
    enum wsi_image_type image_type;
 };
@@ -106,6 +109,12 @@ struct wsi_image_info {
     */
    bool explicit_sync;
 
+   /**
+    * If set, the WSI backend and the WSI device support IDXGIKeyedMutex-based
+    * explicit synchronization. This requires VK_KHR_win32_keyed_mutex
+    */
+   bool dxgi_keyed_mutex;
+
    bool prime_use_linear_modifier;
 
    /* Not really part of VkImageCreateInfo but needed to figure out the
@@ -150,9 +159,6 @@ struct wsi_image_explicit_sync_timeline {
    uint64_t timeline;
    int fd;
    uint32_t handle;
-#ifdef VK_USE_PLATFORM_WIN32_KHR
-   void *nt_handle;
-#endif
 };
 
 enum wsi_swapchain_blit_type {
@@ -511,16 +517,6 @@ wsi_drm_wait_for_explicit_sync_release(struct wsi_swapchain *chain,
 VkResult
 wsi_drm_init_swapchain_implicit_sync(struct wsi_swapchain *chain);
 
-#endif
-
-#ifdef VK_USE_PLATFORM_WIN32_KHR
-VkResult
-wsi_create_image_explicit_sync_win32(const struct wsi_swapchain *chain,
-                                     struct wsi_image *image);
-
-void
-wsi_destroy_image_explicit_sync_win32(const struct wsi_swapchain *chain,
-                                      struct wsi_image *image);
 #endif
 
 struct wsi_interface {

@@ -47,6 +47,16 @@ is_maclh(jay_inst *I)
  * the same in current and previous inst, we need to insert a
  * dummy mov in between.
  */
+static bool
+macl_issue_2(jay_inst *u, jay_inst *v)
+{
+   return !(is_mul(u) || is_maclh(u)) &&
+          jay_num_isa_srcs(u) > 1 &&
+          is_maclh(v) &&
+          u->src[1].file == v->src[1].file &&
+          (u->src[1].reg >> 1) == (v->src[1].reg >> 1);
+}
+
 static void
 insert_dummy_mov(jay_builder *b, jay_inst *u, jay_inst *v)
 {
@@ -55,12 +65,13 @@ insert_dummy_mov(jay_builder *b, jay_inst *u, jay_inst *v)
                   (v->src[1].file == UGPR && jay_num_values(v->src[1]) == 1) &&
                   (u->src[1].reg >> 1) == (v->src[1].reg >> 1);
 
-   bool issue_2 = !(is_mul(u) || is_maclh(u)) &&
-                  jay_num_isa_srcs(u) > 1 && is_maclh(v) &&
-                  u->src[1].file == v->src[1].file &&
-                  (u->src[1].reg >> 1) == (v->src[1].reg >> 1);
+   /* Swapping sources can avoid a move from issue 2, try that */
+   if (macl_issue_2(u, v) &&
+       !jay_is_imm(u->src[jay_num_isa_srcs(u) == 2 ? 1 : 0])) {
+      jay_try_swap_src01(u);
+   }
 
-   if (issue_1 || issue_2) {
+   if (issue_1 || macl_issue_2(u, v)) {
       jay_MOV(b, jay_null(), 0);
    }
 }
@@ -131,6 +142,17 @@ jay_lower_post_sched(jay_shader *shader, uint32_t api, uint32_t float_sizes)
 
             if (intel_needs_workaround(shader->devinfo, 18035690555) && last) {
                insert_dummy_mov(&b, last, I);
+            }
+
+            /* Commute operands to promote instruction compaction */
+            if ((I->op == JAY_OPCODE_MAD && jay_type_is_any_float(I->type)) &&
+                (I->src[1].file == UGPR &&
+                 (I->src[2].file == GPR || I->src[2].file == ACCUM))) {
+               SWAP(I->src[1], I->src[2]);
+            } else if (I->op == JAY_OPCODE_MAC &&
+                       (I->src[0].file == UGPR &&
+                        (I->src[1].file == GPR || I->src[1].file == ACCUM))) {
+               SWAP(I->src[0], I->src[1]);
             }
 
             last = I;

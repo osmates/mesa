@@ -436,7 +436,7 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->texture_mirror_clamp_to_edge = true;
    caps->gl_spirv = true;
    caps->cl_gl_sharing = true;
-   caps->fbfetch_coherent = true;
+   caps->fbfetch_coherent = is_a5xx(screen) || is_a6xx(screen);
    caps->has_const_bw = true;
 
    caps->copy_between_compressed_and_plain_formats =
@@ -593,8 +593,9 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->force_persample_interp = false;
 
    caps->fbfetch =
-      fd_device_version(screen->dev) >= FD_VERSION_GMEM_BASE && is_a6xx(screen) ?
-      screen->max_rts : 0;
+      fd_device_version(screen->dev) >= FD_VERSION_GMEM_BASE &&
+            (is_a5xx(screen) || is_a6xx(screen)) ?
+         screen->max_rts : 0;
    caps->sample_shading = is_a5xx(screen) || is_a6xx(screen);
 
    caps->context_priority_mask = screen->priority_mask;
@@ -635,6 +636,8 @@ fd_init_screen_caps(struct fd_screen *screen)
     * it for later HW.
     */
    caps->gl_clamp = is_a2xx(screen);
+
+   caps->needs_split_planar_samplers = true;
 
    caps->clip_planes =
       /* Gens that support GS, have GS lowered into a quasi-VS which confuses
@@ -684,7 +687,8 @@ fd_init_screen_caps(struct fd_screen *screen)
    caps->max_texture_cube_levels =
       is_a6xx(screen) || is_a5xx(screen) || is_a4xx(screen) ? 15 : 14;
 
-   caps->max_texture_3d_levels = is_a3xx(screen) ? 11 : 12;
+   caps->max_texture_3d_levels =
+      is_a2xx(screen) || is_a3xx(screen) ? 11 : 12;
 
    caps->max_texture_array_layers = is_a6xx(screen) ? 2048 :
       (is_a3xx(screen) || is_a4xx(screen) || is_a5xx(screen) ? 256 : 0);
@@ -763,6 +767,7 @@ fd_init_screen_caps(struct fd_screen *screen)
             BITFIELD_MASK(MESA_SHADER_STAGES);
          caps->shader_subgroup_supported_features |=
             PIPE_SHADER_SUBGROUP_FEATURE_QUAD;
+         caps->shader_subgroup_quad_all_stages = true;
       }
 
       caps->shader_ballot = caps->shader_subgroup_size <= 64;
@@ -1012,6 +1017,7 @@ fd_screen_create(int fd,
       DBG("could not get GMEM size");
       goto fail;
    }
+   uint32_t kernel_gmem_size = val;
    screen->gmemsize_bytes = debug_get_num_option("FD_MESA_GMEM", val);
 
    if (fd_device_version(dev) >= FD_VERSION_GMEM_BASE) {
@@ -1032,6 +1038,7 @@ fd_screen_create(int fd,
       screen->has_timestamp = true;
 
    screen->dev_id = fd_pipe_dev_id(screen->pipe);
+   fd_dev_check_gmem_size(screen->dev_id, kernel_gmem_size);
 
    if (fd_pipe_get_param(screen->pipe, FD_GPU_ID, &val)) {
       DBG("could not get gpu-id");
@@ -1195,7 +1202,7 @@ fd_screen_create(int fd,
 
    pscreen->get_timestamp = fd_screen_get_timestamp;
 
-   if (is_a6xx(screen))
+   if (is_a5xx(screen) || is_a6xx(screen))
       pscreen->convert_timestamp = fd_screen_convert_timestamp;
 
    pscreen->fence_reference = _fd_fence_ref;

@@ -28,6 +28,8 @@ struct vn_renderer_bo {
    /* for internal use only */
    size_t mmap_size;
    void *mmap_ptr;
+   /* the size of the blob resource where the backend knows it, else 0 */
+   VkDeviceSize blob_size;
 };
 
 /*
@@ -73,6 +75,7 @@ struct vn_renderer_info {
    bool has_guest_vram;
    bool needs_sw_wsi;
    bool needs_implicit_queue_sync;
+   bool has_keyed_mutex;
 
    uint32_t max_timeline_count;
 
@@ -87,6 +90,12 @@ struct vn_renderer_info {
 };
 
 struct vn_renderer_submit_batch {
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   /* Primary BOs to fence implicitly */
+   struct vn_renderer_bo *const *bos;
+   uint32_t bo_count;
+#endif
+
    const void *cs_data;
    size_t cs_size;
 
@@ -179,6 +188,12 @@ struct vn_renderer_bo_ops {
       VkMemoryPropertyFlags flags,
       const VkMemoryAllocateInfo *alloc_info,
       struct vn_renderer_bo **out_bo);
+
+   VkResult (*acquire)(struct vn_renderer *renderer, struct vn_renderer_bo *bo,
+                       uint64_t key, uint32_t timeout);
+
+   VkResult (*release)(struct vn_renderer *renderer, struct vn_renderer_bo *bo,
+                       uint64_t key);
 
    VkResult (*query_info)(
       struct vn_renderer *renderer,
@@ -442,6 +457,20 @@ vn_renderer_bo_create_from_handle(struct vn_renderer *renderer,
 
    *out_bo = bo;
    return VK_SUCCESS;
+}
+
+static inline VkResult
+vn_renderer_bo_acquire(struct vn_renderer *renderer, struct vn_renderer_bo *bo,
+                       uint64_t key, uint32_t timeout)
+{
+   return renderer->bo_ops.acquire(renderer, bo, key, timeout);
+}
+
+static inline VkResult
+vn_renderer_bo_release(struct vn_renderer *renderer, struct vn_renderer_bo *bo,
+                       uint64_t key)
+{
+   return renderer->bo_ops.release(renderer, bo, key);
 }
 
 static inline VkResult

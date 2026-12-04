@@ -647,7 +647,9 @@ lp_rast_begin_query(struct lp_rasterizer_task *task,
       pq->start[task->thread_index] = task->thread_data.ps_invocations;
       break;
    case PIPE_QUERY_TIME_ELAPSED:
-      pq->start[task->thread_index] = os_time_get_nano();
+      /* Every bin begins the query: keep the time of the thread's first one. */
+      if (!pq->start[task->thread_index])
+         pq->start[task->thread_index] = os_time_get_nano();
       break;
    default:
       assert(0);
@@ -1077,6 +1079,12 @@ rasterize_scene(struct lp_rasterizer_task *task,
          if (!is_empty_bin(bin))
             rasterize_bin(task, bin, i, j);
       }
+   }
+
+   if (scene->num_timestamp_queries) {
+      const uint64_t now = os_time_get_nano();
+      for (unsigned i = 0; i < scene->num_timestamp_queries; i++)
+         scene->timestamp_queries[i]->end[task->thread_index] = now;
    }
 
 #if LP_BUILD_FORMAT_CACHE_DEBUG

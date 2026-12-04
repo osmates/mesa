@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include "c11/time.h"
 #include "wsi_common_private.h"
 #include "wsi_common_entrypoints.h"
 #include "util/u_debug.h"
@@ -180,6 +181,9 @@ wsi_device_init(struct wsi_device *wsi,
    wsi->has_host_query_reset =
       supported_extensions->EXT_host_query_reset;
 
+   wsi->has_dxgi_keyed_mutex =
+      supported_extensions->KHR_win32_keyed_mutex;
+
    /* We cannot expose KHR_present_wait without timeline semaphores. */
    assert(!wsi->has_present_wait || wsi->has_timeline_semaphore);
 
@@ -234,6 +238,7 @@ wsi_device_init(struct wsi_device *wsi,
 #endif
    WSI_GET_CB(ResetFences);
    WSI_GET_CB(QueueSubmit2);
+   WSI_GET_CB(GetDeviceQueue);
    WSI_GET_CB(SetDebugUtilsObjectNameEXT);
    WSI_GET_CB(WaitForFences);
    WSI_GET_CB(MapMemory);
@@ -459,8 +464,8 @@ configure_image(const struct wsi_swapchain *chain,
                 const struct wsi_base_image_params *params,
                 struct wsi_image_info *info)
 {
+   memset(info, 0, sizeof(*info));
    info->image_type = params->image_type;
-   info->color_space = pCreateInfo->imageColorSpace;
 
    switch (params->image_type) {
    case WSI_IMAGE_TYPE_CPU: {
@@ -716,7 +721,6 @@ wsi_configure_image(const struct wsi_swapchain *chain,
                     VkExternalMemoryHandleTypeFlags handle_types,
                     struct wsi_image_info *info)
 {
-   memset(info, 0, sizeof(*info));
    uint32_t queue_family_count = 1;
 
    if (pCreateInfo->imageSharingMode == VK_SHARING_MODE_CONCURRENT)
@@ -925,10 +929,6 @@ wsi_create_image(const struct wsi_swapchain *chain,
       result = wsi_create_image_explicit_sync_drm(chain, image);
       if (result != VK_SUCCESS)
          goto fail;
-#elif defined(VK_USE_PLATFORM_WIN32_KHR)
-      result = wsi_create_image_explicit_sync_win32(chain, image);
-      if (result != VK_SUCCESS)
-         goto fail;
 #else
       result = VK_ERROR_FEATURE_NOT_PRESENT;
       goto fail;
@@ -1043,8 +1043,6 @@ wsi_destroy_image(const struct wsi_swapchain *chain,
    if (image->explicit_sync[WSI_ES_ACQUIRE].semaphore) {
 #if HAVE_LIBDRM
       wsi_destroy_image_explicit_sync_drm(chain, image);
-#elif defined(VK_USE_PLATFORM_WIN32_KHR)
-      wsi_destroy_image_explicit_sync_win32(chain, image);
 #endif
    }
 
@@ -2247,6 +2245,44 @@ wsi_AcquireNextImageKHR(VkDevice _device,
                                                       pImageIndex);
 }
 
+#ifdef _WIN32
+static VkResult
+wsi_create_sync_for_explicit_sync(struct vk_device *device,
+                                  const struct wsi_swapchain *chain,
+                                  const struct wsi_image *image,
+                                  struct vk_sync **sync)
+{
+   if (!chain->image_info.explicit_sync)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   if (device->copy_sync_payloads == NULL)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   VkResult result = vk_sync_create(device, device->physical->supported_sync_types[0],
+                                    0 /* flags */, 0 /* initial_value */, sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const struct wsi_image_explicit_sync_timeline *release =
+      &image->explicit_sync[WSI_ES_RELEASE];
+   VK_FROM_HANDLE(vk_semaphore, semaphore, release->semaphore);
+
+   struct vk_sync_wait wait = {
+      .sync = vk_semaphore_get_active_sync(semaphore),
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .wait_value = release->timeline,
+   };
+
+   struct vk_sync_signal signal = {
+      .sync = *sync,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .signal_value = 0,
+   };
+
+   return device->copy_sync_payloads(device, 1, &wait, 1, &signal);
+}
+#endif
+
 static VkResult
 wsi_signal_semaphore_for_image(struct vk_device *device,
                                const struct wsi_swapchain *chain,
@@ -2268,6 +2304,13 @@ wsi_signal_semaphore_for_image(struct vk_device *device,
       wsi_create_sync_for_dma_buf_wait(chain, image,
                                        VK_SYNC_FEATURE_GPU_WAIT,
                                        &semaphore->temporary);
+   if (result != VK_ERROR_FEATURE_NOT_PRESENT)
+      return result;
+#endif
+
+#ifdef _WIN32
+   VkResult result = wsi_create_sync_for_explicit_sync(device, chain, image,
+                                                       &semaphore->temporary);
    if (result != VK_ERROR_FEATURE_NOT_PRESENT)
       return result;
 #endif
@@ -2298,6 +2341,13 @@ wsi_signal_fence_for_image(struct vk_device *device,
       wsi_create_sync_for_dma_buf_wait(chain, image,
                                        VK_SYNC_FEATURE_CPU_WAIT,
                                        &fence->temporary);
+   if (result != VK_ERROR_FEATURE_NOT_PRESENT)
+      return result;
+#endif
+
+#ifdef _WIN32
+   VkResult result = wsi_create_sync_for_explicit_sync(device, chain, image,
+                                                       &fence->temporary);
    if (result != VK_ERROR_FEATURE_NOT_PRESENT)
       return result;
 #endif
@@ -2406,7 +2456,10 @@ wsi_queue_submit2_unordered(const struct wsi_device *wsi,
                             uint32_t fence_count,
                             const VkFence *fences)
 {
-   if (!wsi->disable_unordered_submits &&
+   const VkWin32KeyedMutexAcquireReleaseInfoKHR *keyed_mutex_info =
+      vk_find_struct_const(info->pNext, WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR);
+
+   if (!wsi->disable_unordered_submits && keyed_mutex_info == NULL &&
        info->commandBufferInfoCount == 0 &&
        queue->base.device->copy_sync_payloads != NULL) {
       /* This helper is unordered so if there are no command buffers, we can
@@ -2733,11 +2786,21 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                   ARRAY_SIZE(image_signal_infos[0].fences));
       uint32_t command_buffer_count = 0, signal_semaphore_count = 0, fence_count = 0;
 
+      STACK_ARRAY(VkDeviceMemory, release_memories, pPresentInfo->swapchainCount);
+      STACK_ARRAY(uint64_t, release_keys, pPresentInfo->swapchainCount);
+      uint32_t release_count = 0;
+
       for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
          VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
          uint32_t image_index = pPresentInfo->pImageIndices[i];
          struct wsi_image *image =
             swapchain->get_wsi_image(swapchain, image_index);
+
+         if (swapchain->image_info.dxgi_keyed_mutex) {
+            release_memories[release_count] = image->memory;
+            release_keys[release_count] = DXGI_MUTEX_KEY_D3D11;
+            release_count++;
+         }
 
          bool separate_queue_blit = swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT &&
                                     swapchain->blit.queue != NULL;
@@ -2800,8 +2863,21 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          }
       }
 
+      const void *pnext = NULL;
+
+      VkWin32KeyedMutexAcquireReleaseInfoKHR keyed_mutex = {
+         .sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR,
+         .releaseCount = release_count,
+         .pReleaseSyncs = release_memories,
+         .pReleaseKeys = release_keys,
+      };
+
+      if (release_count > 0)
+         pnext = &keyed_mutex;
+
       const VkSubmitInfo2 submit_info = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+         .pNext = pnext,
          .waitSemaphoreInfoCount = pPresentInfo->waitSemaphoreCount,
          .pWaitSemaphoreInfos = semaphore_wait_infos,
          .commandBufferInfoCount = command_buffer_count,
@@ -2822,6 +2898,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       STACK_ARRAY_FINISH(fences);
       STACK_ARRAY_FINISH(signal_semaphore_infos);
       STACK_ARRAY_FINISH(command_buffer_infos);
+      STACK_ARRAY_FINISH(release_memories);
+      STACK_ARRAY_FINISH(release_keys);
    }
 
    /* Now do blits on any blit queues */

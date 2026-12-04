@@ -101,6 +101,7 @@ nvk_files = files(
 )
 
 nvkcl_files = files(
+  'cl/nvk_clear_r32g32b32.cl',
   'cl/nvk_query.cl',
   'cl/nvk_copy_indirect.cl',
 )
@@ -112,7 +113,7 @@ nvk_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'nvk',
-    '--beta', with_vulkan_beta.to_string(),
+    vulkan_gen_beta_arg,
   ],
   depend_files : vk_entrypoints_gen_depend_files,
 )

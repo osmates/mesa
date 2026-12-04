@@ -13,6 +13,7 @@
 #include "kk_cmd_buffer.h"
 #include "kk_format.h"
 #include "kk_image_view.h"
+#include "kk_instance.h"
 #include "kk_physical_device.h"
 #include "kk_query_pool.h"
 
@@ -362,6 +363,16 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    render->rendering_to_whole_framebuffer = is_whole_framebuffer;
 
+   if (!is_whole_framebuffer) {
+      /* Vulkan allows overlapping render passes with the same images as long
+       * as their render areas don't overlap.
+       * Metal does not.
+       * The render pass can also overlap with other work if that's outside
+       * the render area so we need a barrier for all stages unfortunately. */
+      cmd->barrier.pending.after |= MTL_STAGE_ALL;
+      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
+   }
+
    /* renderTargetWidth/Height doesn't seem to guarantee
     * that the attachments won't get touched outside the area
     * so just checking for offset = 0 doesn't cut it. */
@@ -531,6 +542,7 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        UNUSED const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
    struct kk_rendering_state *render = &cmd->state.gfx.render;
    bool need_meta_resolve = false;
 
@@ -628,6 +640,16 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    kk_apply_attachment_store_ops(cmd, false);
 
+   if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
+      /* We assume suspending render passes are at the end of the command buffer
+       * so avoid adding pending stages which would force us to create a compute
+       * encoder. Hopefully we'll be able to properly support suspend+resume at
+       * some point which will make this barrier obsolete. */
+      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                               MTL_STAGE_FRAGMENT,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+
    /* Clean up previous encoder */
    cs_end(cmd);
    mtl_release(cmd->state.gfx.render_pass_descriptor);
@@ -637,10 +659,32 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
       need_meta_resolve = false;
 
+   if (need_meta_resolve ||
+       (render->flags & VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT)) {
+      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
+      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
+   }
+
+   bool rendering_to_whole_framebuffer = render->rendering_to_whole_framebuffer;
    memset(render, 0, sizeof(*render));
 
    if (need_meta_resolve) {
       kk_meta_resolve_rendering(cmd, &vk_render);
+   }
+
+   if (!rendering_to_whole_framebuffer) {
+      /* The render pass could overlap with other work as long as the render
+       * area doesn't overlap with read/writes from that work.
+       * We need a barrier in Metal. */
+      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
+      cmd->barrier.pending.before |= MTL_STAGE_ALL;
+   }
+
+   struct kk_instance *instance = kk_physical_device_instance(
+      (struct kk_physical_device *)dev->vk.physical);
+   if (instance->drirc.misc.sync_render_passes) {
+      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
+      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
    }
 }
 
@@ -833,37 +877,13 @@ kk_calculate_vbo_clamp(uint64_t vbuf, uint64_t sink, enum pipe_format format,
    }
 }
 
-/* The VS keeps the pipeline's GS info, including a passthrough GS added
- * for transform feedback. Return NULL if the pipeline has no GS. */
-static const struct poly_gs_info *
-kk_gs_info(struct kk_cmd_buffer *cmd)
-{
-   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-   if (vs && (vs->info.vs.additional_stages_bits &
-              BITFIELD_BIT(MESA_SHADER_GEOMETRY)))
-      return &vs->info.vs.gs;
-
-   return NULL;
-}
-
-/* Whether the draw uses the passthrough GS variant for adjacency topologies,
- * which has its own render pipeline */
-static bool
-kk_gs_adjacency(struct kk_cmd_buffer *cmd)
-{
-   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-   return vs->pipeline.gfx.render_adjacency &&
-          mesa_prim_has_adjacency(vk_topology_to_mesa(
-             cmd->vk.dynamic_graphics_state.ia.primitive_topology));
-}
-
 /* The GS output primitive if one is bound, otherwise the input topology */
 static enum mesa_prim
 kk_rast_prim(struct kk_cmd_buffer *cmd)
 {
-   const struct poly_gs_info *gs = kk_gs_info(cmd);
+   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
    if (gs)
-      return gs->mode;
+      return gs->info.gs.mode;
 
    return vk_topology_to_mesa(
       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
@@ -991,6 +1011,9 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
          kk_apply_attachment_store_ops(cmd, true);
       }
 
+      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                               MTL_STAGE_FRAGMENT,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
       cmd->state.gfx.need_to_start_render_pass = true;
@@ -1021,13 +1044,9 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
       mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
    }
 
-   /* A passthrough GS has a render pipeline per topology class variant */
-   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-   if (IS_SHADER_DIRTY(VERTEX) || (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) &&
-                                   vs->pipeline.gfx.render_adjacency)) {
-      mtl_render_set_pipeline_state(enc, kk_gs_adjacency(cmd)
-                                            ? vs->pipeline.gfx.render_adjacency
-                                            : vs->pipeline.gfx.render);
+   if (IS_SHADER_DIRTY(VERTEX)) {
+      struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
       if (gfx->depth_stencil_state)
          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
    }
@@ -1081,18 +1100,34 @@ kk_heap(struct kk_cmd_buffer *cmd)
 
    /* We need to free all allocations after each command buffer execution */
    if (!cmd->uses_heap) {
+      /* Wait for the stages that use the heap in other command buffers. */
+      struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+      mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX,
+                                     MTL_STAGE_DISPATCH,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+      enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+      if (used_stages & MTL_STAGE_DISPATCH)
+         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
       uint64_t addr = dev->heap->gpu;
 
       /* Zeroing the allocated index frees everything. Force compute encoder
        * since this path is only taken by tessellation, GS and unroll, which
        * already force a compute encoder break */
-      mtl_compute_encoder *encoder = cs_get_compute(cmd);
-      kk_cmd_write(cmd, (struct libkk_imm_write){
-                           addr + offsetof(struct poly_heap, bottom), 0});
+      libkk_write_u32(cmd, kk_grid_1d(1), true,
+                      addr + offsetof(struct poly_heap, bottom), 0u);
+
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
       /* Ensure heap is set to 0 before we allocate anything. */
-      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_DISPATCH,
-                                       MTL_STAGE_DISPATCH);
+      mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+                               MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
       cmd->uses_heap = true;
    }
@@ -1313,9 +1348,9 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
    bool indirect = kk_grid_is_indirect(draw->grid) ||
                    cmd->state.shaders[MESA_SHADER_TESS_EVAL];
    struct kk_graphics_state *gfx = &cmd->state.gfx;
-   const struct poly_gs_info *gs = kk_gs_info(cmd);
-   enum poly_gs_shape shape = gs->shape;
-   uint32_t max_indices = gs->max_indices;
+   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   enum poly_gs_shape shape = gs->info.gs.shape;
+   uint32_t max_indices = gs->info.gs.max_indices;
 
    enum mesa_prim mode = kk_gs_in_prim(cmd);
    if (restart)
@@ -1325,36 +1360,6 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
 
    struct poly_geometry_params params;
    poly_geometry_params_init(&params, mode, wg_size);
-
-   if (gs->xfb) {
-      if (!gfx->xfb.scratch) {
-         const uint32_t zero[2] = {0u};
-         gfx->xfb.scratch = kk_pool_upload(cmd, zero, sizeof(zero), 4).gpu;
-      }
-
-      uint64_t zero = gfx->xfb.scratch;
-      uint64_t scratch = gfx->xfb.scratch + sizeof(uint32_t);
-
-      for (unsigned i = 0; i < POLY_MAX_SO_BUFFERS; ++i) {
-         if (gfx->xfb.enabled) {
-            params.xfb_base_original[i] = gfx->xfb.buffers[i].addr;
-            params.xfb_size[i] = gfx->xfb.buffers[i].range;
-            params.xfb_offs_ptrs[i] = gfx->xfb.offsets + i * sizeof(uint32_t);
-         } else {
-            params.xfb_offs_ptrs[i] = zero;
-         }
-      }
-
-      for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
-         uint64_t q = gfx->xfb.enabled ? gfx->xfb.queries[i] : 0;
-         params.xfb_prims_generated_counter[i] = q ? q : scratch;
-         params.prims_generated_counter[i] = q ? q + sizeof(uint64_t) : scratch;
-         params.xfb_overflow[i] = scratch;
-      }
-
-      params.xfb_any_overflow = scratch;
-      params.count_buffer_stride = gs->count_words * sizeof(uint32_t);
-   }
 
    if (indirect) {
       /* The indirect setup kernel writes the draw and allocates from the
@@ -1368,13 +1373,6 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
       gfx->gs.index_count = params.draw.index_count;
       gfx->gs.instance_count = params.draw.instance_count;
 
-      /* Pre-GS reads the first primitive's counts even when the draw has
-       * none, so allocate at least those. */
-      uint32_t count_size_B =
-         MAX2(params.input_primitives, 1) * params.count_buffer_stride;
-      if (gs->prefix_sum)
-         params.count_buffer = kk_pool_alloc(cmd, count_size_B, 4).gpu;
-
       if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
          uint32_t size_B = gfx->gs.index_count * sizeof(uint32_t);
          params.output_index_buffer = kk_pool_alloc(cmd, size_B, 4).gpu;
@@ -1385,9 +1383,9 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
 
    if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
       /* Metal has no 8-bit indices and restarts 16-bit ones at 0xFFFF */
-      uint16_t indices[ARRAY_SIZE(gs->topology)];
+      uint16_t indices[ARRAY_SIZE(gs->info.gs.topology)];
       for (uint32_t i = 0u; i < max_indices; ++i) {
-         uint8_t index = gs->topology[i];
+         uint8_t index = gs->info.gs.topology[i];
          indices[i] = index == UINT8_MAX ? UINT16_MAX : index;
       }
 
@@ -1417,15 +1415,8 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       desc->root_dirty = true;
    }
 
-   /* A nonzero stream rasterizes nothing without a multistream GS. */
-   const struct poly_gs_info *gs = kk_gs_info(cmd);
-   bool rast_discard =
-      dyn->rs.rasterizer_discard_enable ||
-      (dyn->rs.rasterization_stream != 0 && !(gs && gs->multistream));
-
-   if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) ||
-       IS_DIRTY(RS_RASTERIZATION_STREAM) || IS_SHADER_DIRTY(VERTEX)) {
-      if (rast_discard) {
+   if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE)) {
+      if (dyn->rs.rasterizer_discard_enable) {
          set_empty_scissor(enc);
       } else {
          /* Enforce setting the correct scissors */
@@ -1434,7 +1425,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 
    if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
-       IS_SHADER_DIRTY(VERTEX) || IS_SHADER_DIRTY(GEOMETRY)) {
+       IS_SHADER_DIRTY(GEOMETRY)) {
       /* Only disable rendering if primitive type is culled. */
       gfx->is_cull_front_and_back =
          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
@@ -1450,7 +1441,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
    }
 
    /* We enable raster discard by setting scissor to size (0, 0) */
-   if (!(rast_discard || gfx->is_cull_front_and_back) &&
+   if (!(dyn->rs.rasterizer_discard_enable || gfx->is_cull_front_and_back) &&
        (IS_DIRTY(VP_VIEWPORT_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
         IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_SCISSORS) ||
         IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE)))
@@ -1688,6 +1679,13 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
          in_addr = patched.gpu;
          in_stride_el = out_stride_el;
       }
+
+      /* Make the indirect commands visible for future compute work.
+       * There will be a future barrier that makes it visible for the vertex
+       * stage. */
+      mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    }
 
    data->indirect_command.addr = patched.gpu;
@@ -1753,6 +1751,12 @@ kk_unroll_geometry(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    kk_set_unrolled_draw(cmd, data, u_decomposed_prim(data->prim),
                         out_draws.gpu);
 
+   /* Intra-encoder barrier in case there's more pre-draw compute work after
+    * this. */
+   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                    MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
    return true;
 }
 
@@ -1787,6 +1791,12 @@ kk_unroll_adjacency(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
                                  info);
 
    kk_set_unrolled_draw(cmd, data, u_reduced_prim(data->prim), out_draws.gpu);
+
+   /* Intra-encoder barrier in case there's more pre-draw compute work after
+    * this. */
+   mtl_barrier_after_encoder_stages(cmd->metal.compute, MTL_STAGE_DISPATCH,
+                                    MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    return true;
 }
@@ -1827,7 +1837,7 @@ build_per_draw_upload_mask(struct kk_cmd_buffer *cmd)
    }
 
    /* So does a GS */
-   if (kk_gs_info(cmd)) {
+   if (cmd->state.shaders[MESA_SHADER_GEOMETRY]) {
       mask |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
    }
 
@@ -2043,12 +2053,11 @@ requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 {
    /* No need to unroll for tessellation. Robustness is handled by tessellator,
     * restart is not supported for patch lists, and flat-shading does not have a
-    * well-defined vertex used when tessellating. A GS, the passthrough one
-    * included, reads any index size and topology through poly's bounds-checked
-    * input assembly, and kk_draw_without_restart unrolls restart before it
-    * runs. */
+    * well-defined vertex used when tessellating. A GS reads any index size and
+    * topology through poly's bounds-checked input assembly, and
+    * kk_draw_without_restart unrolls restart before it runs. */
    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
-   bool geom = kk_gs_info(cmd);
+   bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
    if (tess || geom)
       return false;
 
@@ -2133,7 +2142,6 @@ kk_upload_per_draw_data(struct kk_cmd_buffer *cmd, uint32_t upload_mask,
          &cmd->vk.dynamic_graphics_state;
       gfx->per_draw_data.provoking_last =
          dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-      gfx->per_draw_data.rasterization_stream = dyn->rs.rasterization_stream;
    }
 
    struct kk_ptr shader_data_gpu =
@@ -2171,6 +2179,8 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
    uint64_t state = gfx->per_draw_data.tess_params;
    struct kk_tess_info info = gfx->tess.info;
 
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+
    /* Setup grids */
    if (kk_grid_is_indirect(draw.grid)) {
       struct libkk_tess_setup_indirect_args args = {
@@ -2190,6 +2200,9 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
       }
 
       libkk_tess_setup_indirect_struct(cmd, kk_grid_1d(1), true, args);
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
       uint32_t grid_stride = sizeof(uint32_t) * 3;
       grid_vs = kk_grid_indirect(gfx->tess.indirect_ptr.gpu + 0u * grid_stride);
@@ -2206,15 +2219,14 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
    }
 
    /* First launch the VS and TCS */
-
-   mtl_compute_encoder *enc = cs_get_compute(cmd);
    {
       mtl_compute_pipeline_state *pipeline = vs->pipeline.gfx.pre_render[0];
       struct mtl_size local_size = {KK_POLY_WG_SIZE, 1, 1};
-      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
-                                       MTL_STAGE_DISPATCH);
       mtl_compute_set_pipeline_state(enc, pipeline);
       kk_dispatch_compute(enc, grid_vs, local_size);
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    }
    {
       mtl_compute_pipeline_state *pipeline = vs->pipeline.gfx.pre_render[1];
@@ -2223,17 +2235,23 @@ kk_launch_tess(struct kk_cmd_buffer *cmd, struct kk_draw_data draw)
        * empty data. We set restart to true to avoid unroll. */
       if (grid_tcs.mode == KK_GRID_DIRECT && grid_tcs.size.x == 0u)
          return (struct kk_draw_data){.grid = kk_grid_1d(0u)};
-      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
-                                       MTL_STAGE_DISPATCH);
+
       mtl_compute_set_pipeline_state(enc, pipeline);
       kk_dispatch_compute(enc, grid_tcs, local_size);
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    }
 
    /* First generate counts, then prefix sum them, and then tessellate. */
    libkk_tessellate(cmd, grid_tess, true, info.mode, POLY_TESS_MODE_COUNT,
                     state);
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    libkk_prefix_sum_tess(cmd, kk_grid_1d(1024u), true, state);
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    libkk_tessellate(cmd, grid_tess, true, info.mode, POLY_TESS_MODE_WITH_COUNTS,
                     state);
@@ -2288,17 +2306,23 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
    struct kk_graphics_state *gfx = &cmd->state.gfx;
    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
    struct kk_shader *tes = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
-   const struct poly_gs_info *gs = kk_gs_info(cmd);
+   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
    uint64_t vertex_params = gfx->per_draw_data.vertex_params;
    uint64_t geometry_params = gfx->per_draw_data.geometry_params;
-   enum poly_gs_shape shape = gs->shape;
+   enum poly_gs_shape shape = gs->info.gs.shape;
    struct kk_grid grid_vs, grid_gs;
 
    enum mesa_prim mode = kk_gs_in_prim(cmd);
 
+   mtl_compute_encoder *enc = cs_get_compute(cmd);
+
    if (restart) {
       draw = kk_draw_without_restart(cmd, data, draw);
       mode = u_decomposed_prim(mode);
+
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    }
 
    if (kk_grid_is_indirect(draw.grid)) {
@@ -2310,8 +2334,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
          .heap = kk_heap(cmd),
          .vs_outputs = (tes ? tes : vs)->info.outputs_written,
          .prim = mode,
-         .is_prefix_summing = gs->prefix_sum,
-         .max_indices = gs->max_indices,
+         .max_indices = gs->info.gs.max_indices,
          .shape = shape,
       };
 
@@ -2340,49 +2363,26 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
     * pipelines */
    uint32_t pre_render_count = vs->pipeline.gfx.pre_render_count;
    struct mtl_size local_size = {KK_POLY_WG_SIZE, 1, 1};
-   mtl_compute_encoder *enc = cs_get_compute(cmd);
 
    /* KK_WORKAROUND_19 */
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19)))
       mtl_set_threadgroup_memory_length(enc, 16u, 0u);
 
-   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH);
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
    mtl_compute_set_pipeline_state(
       enc, vs->pipeline.gfx.pre_render[pre_render_count - 2u]);
    kk_dispatch_compute(enc, grid_vs, local_size);
 
-   /* Prefix sum the dynamic counts to find each primitive's capture offset.
-    * Pre-GS limits capture to the buffer space and updates offsets and queries.
-    * This doesn't limit rasterization. */
-   if (gs->xfb) {
-      if (gs->count_words) {
-         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
-                                          MTL_STAGE_DISPATCH);
-         mtl_compute_set_pipeline_state(enc, vs->pipeline.gfx.gs_count);
-         kk_dispatch_compute(enc, grid_gs, local_size);
-      }
-
-      if (gs->prefix_sum) {
-         libkk_prefix_sum_geom(cmd, kk_grid_1d(1024u * gs->count_words), true,
-                               geometry_params);
-      }
-
-      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
-                                       MTL_STAGE_DISPATCH);
-      mtl_compute_set_pipeline_state(enc, vs->pipeline.gfx.pre_gs);
-      mtl_dispatch_threads(enc, (struct mtl_size){1u, 1u, 1u},
-                           (struct mtl_size){1u, 1u, 1u});
-   }
-
-   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
-                                    MTL_STAGE_DISPATCH);
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    mtl_compute_set_pipeline_state(
       enc, vs->pipeline.gfx.pre_render[pre_render_count - 1u]);
    kk_dispatch_compute(enc, grid_gs, local_size);
 
    struct kk_draw_data rast = {
-      .primitive_type = mesa_prim_to_mtl_primitive_type(gs->mode),
+      .primitive_type = mesa_prim_to_mtl_primitive_type(gs->info.gs.mode),
    };
 
    if (poly_gs_indexed(shape)) {
@@ -2408,7 +2408,8 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
                 uint32_t draw_id)
 {
    /* Emulated stages rasterize a primitive of their own */
-   bool emulated = cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_gs_info(cmd);
+   bool emulated = cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
+                   cmd->state.shaders[MESA_SHADER_GEOMETRY];
    struct kk_draw_data draw = {
       .index.gpu = data->index_buffer,
       .index.el_size_B = data->index_buffer_el_size_B,
@@ -2446,6 +2447,7 @@ static void
 kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
    kk_flush_gfx_state(cmd);
 
@@ -2455,25 +2457,79 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
       dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
 
    /* Convert to indirect and process predicates. Skip draw if we fail. */
+   bool draw_was_predicated = data->predicate_count > 0;
    if (data->predicate_count > 0 && !kk_predicate_draws(cmd, data))
       return;
 
    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
-   bool geom = kk_gs_info(cmd);
+   bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+   bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+
+   bool draw_requires_unroll = requires_unroll(cmd, data);
+   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) || tess ||
+       geom) {
+      /* Do a barrier here because the vertex shader is now executed as a
+       * compute shader or relies on work that comes from a compute shader.
+       * We want to avoid emitting MTL_STAGE_DISPATCH for regular
+       * VK_PIPELINE_STAGE_VERTEX_SHADER and
+       * VK_PIPELINE_STAGE_VERTEX_ATTRIBUTE_BIT barriers. Make sure any changes
+       * to the vertex/index buffers are visible to compute shaders. We can use
+       * the emulated dependency chains here. */
+
+      /* Make sure we have interrupted the render pass. */
+      struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+
+      enum mtl_stages stages =
+         MTL_STAGE_VERTEX |
+         cmd->barrier.chained_stages[mtl_stage_to_index(MTL_STAGE_VERTEX)];
+      mtl_barrier_after_queue_stages(enc, stages, MTL_STAGE_DISPATCH,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
+      enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+      if (stages & used_stages) {
+         /* Compute or copy was in the chained stages, and we had compute/copy
+          * work in the encoder. */
+         mtl_barrier_after_encoder_stages(enc, stages & used_stages,
+                                          MTL_STAGE_DISPATCH,
+                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
+   }
 
    /* Unroll geometry. Skip draw if we fail. */
-   if (requires_unroll(cmd, data) && !kk_unroll_geometry(cmd, data))
+   if (draw_requires_unroll && !kk_unroll_geometry(cmd, data))
       return;
 
    if (!geom && mesa_prim_has_adjacency(data->prim) &&
        !kk_unroll_adjacency(cmd, data))
       return;
 
+   if (draw_requires_unroll || mesa_prim_has_adjacency(data->prim) ||
+       draw_was_predicated) {
+      /* Make the unrolled geometry or the indirect command visible to the
+       * vertex stage. Do this even when TESS/GS is active because that might
+       * execute as a Metal VS. */
+      struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+      mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+                               MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
+                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      /* There might be more compute work because of tess or geometry shaders. */
+      mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                       MTL_STAGE_DISPATCH,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+
    /* Patch lists do not restart, so only a GS fed by the input assembly needs
     * its restarts unrolled. The unroll kernel reads an indirect draw. */
    bool gs_restart = geom && !tess && data->restart && data->indexed;
    if (gs_restart && !kk_convert_to_indirect_draw(cmd, data))
       return;
+
+   if (fs)
+      kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
+
+   /* Only clear VERTEX chain stages after unroll and emulated stage barrier.
+    * So we can use the chained stages there. */
+   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_VERTEX);
 
    for (uint32_t i = 0; i < data->draw_count; i++) {
       struct kk_draw_data draw_data = build_draw_data(cmd, data, i);
@@ -2486,6 +2542,13 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
          draw_data = kk_launch_tess(cmd, draw_data);
       if (geom)
          draw_data = kk_launch_gs_prerast(cmd, data, draw_data, gs_restart);
+
+      if (tess || geom) {
+         mtl_compute_encoder *enc = cs_get_compute(cmd);
+         mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+                                  kk_enabled_stages(dev),
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      }
 
       /* TODO_KOSMICKRISP Remove this once unroll, tess and any compute does not
        * split render pass */
@@ -2803,133 +2866,6 @@ kk_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer,
       .predicate_addr[1] = cmd->state.cond_render.address,
       .indirect_command.addr = pInfo->addressRange.address,
       .indirect_command.stride = pInfo->addressRange.stride,
-   };
-
-   kk_draw(cmd, &data);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-kk_CmdBindTransformFeedbackBuffers2EXT(
-   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
-   const VkBindTransformFeedbackBuffer2InfoEXT *pBindingInfos)
-{
-   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-
-   /* With VK_WHOLE_SIZE the size can exceed maxTransformFeedbackBufferSize,
-    * and poly's buffer sizes are 32-bit. */
-   for (uint32_t i = 0; i < bindingCount; i++) {
-      cmd->state.gfx.xfb.buffers[firstBinding + i] = (struct kk_addr_range){
-         .addr = pBindingInfos[i].addressRange.address,
-         .range = MIN2(pBindingInfos[i].addressRange.size, UINT32_MAX),
-      };
-   }
-}
-
-/* Draws use offsets in command buffer memory. Begin reads supplied counters
- * and zeros the rest. End writes offsets back to supplied counters. */
-static void
-kk_begin_end_xfb(struct kk_cmd_buffer *cmd, uint32_t first_counter,
-                 uint32_t counter_count,
-                 const VkBindTransformFeedbackBuffer2InfoEXT *counters,
-                 bool begin)
-{
-   struct kk_graphics_state *gfx = &cmd->state.gfx;
-
-   gfx->xfb.enabled = begin;
-
-   if (!gfx->xfb.offsets) {
-      gfx->xfb.offsets =
-         kk_pool_alloc(cmd, POLY_MAX_SO_BUFFERS * sizeof(uint32_t), 4).gpu;
-   }
-
-   struct libkk_xfb_counter_copy params = {};
-   unsigned copies = 0;
-
-   if (begin) {
-      for (copies = 0; copies < POLY_MAX_SO_BUFFERS; ++copies)
-         params.dest[copies] = gfx->xfb.offsets + copies * sizeof(uint32_t);
-   }
-
-   for (uint32_t i = 0; counters && i < counter_count; ++i) {
-      uint64_t addr = counters[i].addressRange.address;
-      if (!addr)
-         continue;
-
-      uint32_t idx = first_counter + i;
-      if (begin) {
-         params.src[idx] = addr;
-      } else {
-         params.dest[copies] = addr;
-         params.src[copies] = gfx->xfb.offsets + idx * sizeof(uint32_t);
-         ++copies;
-      }
-   }
-
-   if (copies > 0) {
-      libkk_copy_xfb_counters(
-         cmd, kk_grid_1d(copies), true,
-         kk_pool_upload(cmd, &params, sizeof(params), 8).gpu);
-   }
-}
-
-VKAPI_ATTR void VKAPI_CALL
-kk_CmdBeginTransformFeedback2EXT(
-   VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
-   uint32_t counterRangeCount,
-   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
-{
-   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-   kk_begin_end_xfb(cmd, firstCounterRange, counterRangeCount, pCounterInfos,
-                    true);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-kk_CmdEndTransformFeedback2EXT(
-   VkCommandBuffer commandBuffer, uint32_t firstCounterRange,
-   uint32_t counterRangeCount,
-   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfos)
-{
-   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-   kk_begin_end_xfb(cmd, firstCounterRange, counterRangeCount, pCounterInfos,
-                    false);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-kk_CmdDrawIndirectByteCount2EXT(
-   VkCommandBuffer commandBuffer, uint32_t instanceCount,
-   uint32_t firstInstance,
-   const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo,
-   uint32_t counterOffset, uint32_t vertexStride)
-{
-   /* Metal validation complains about draws with no instances. */
-   if (instanceCount == 0)
-      return;
-
-   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
-
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
-
-   struct kk_ptr draw = kk_pool_alloc(cmd, sizeof(VkDrawIndirectCommand), 4u);
-   if (unlikely(!draw.gpu))
-      return;
-
-   libkk_draw_byte_count(cmd, kk_grid_1d(1u), true, draw.gpu,
-                         pCounterInfo->addressRange.address, counterOffset,
-                         vertexStride, instanceCount, firstInstance);
-
-   struct kk_draw_command data = {
-      .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
-      .upload_mask = build_per_draw_upload_mask(cmd),
-      .indirect = true,
-      .predicate_count = cmd->state.cond_render.enabled ? 1u : 0u,
-      .predicate_op[0] = cmd->state.cond_render.inverted
-                            ? KK_PREDICATE_EQ_ZERO
-                            : KK_PREDICATE_NEQ_ZERO,
-      .draw_count = 1,
-      .predicate_addr[0] = cmd->state.cond_render.address,
-      .indirect_command.addr = draw.gpu,
-      .indirect_command.stride = sizeof(VkDrawIndirectCommand),
    };
 
    kk_draw(cmd, &data);

@@ -515,15 +515,17 @@ ir3_screen_init(struct pipe_screen *pscreen)
    struct fd_screen *screen = fd_screen(pscreen);
 
    struct ir3_compiler_options options = {
-      .bindless_fb_read_descriptor =
-         ir3_shader_descriptor_set(MESA_SHADER_FRAGMENT),
-      .bindless_fb_read_slot = IR3_BINDLESS_IMAGE_OFFSET +
-                               IR3_BINDLESS_IMAGE_COUNT - 1 - screen->max_rts,
+      .bindless_fb_read_descriptor = -1,
+      .bindless_fb_read_slot = -1,
       .dual_color_blend_by_location = screen->driconf.dual_color_blend_by_location,
       .uche_trap_base = screen->uche_trap_base,
    };
 
    if (screen->gen >= 6) {
+      options.bindless_fb_read_descriptor =
+         ir3_shader_descriptor_set(MESA_SHADER_FRAGMENT);
+      options.bindless_fb_read_slot = IR3_BINDLESS_IMAGE_OFFSET +
+                                      IR3_BINDLESS_IMAGE_COUNT - 1 - screen->max_rts;
       options.lower_base_vertex = true;
    }
 
@@ -624,6 +626,8 @@ ir3_get_private_mem(struct fd_screen *screen, const struct ir3_shader_variant *s
          fd_bo_del(screen->pvtmem[so->pvtmem_per_wave].bo);
 
       uint32_t per_sp_size = align(per_fiber_size * fibers_per_sp, 1 << 12);
+      if (so->pvtmem_per_wave && FD_QUIRK(screen->info, QCTDD10982019_double_pvtmem_size))
+         per_sp_size *= 2;
       uint32_t total_size = per_sp_size * num_sp_cores;
 
       screen->pvtmem[so->pvtmem_per_wave].per_fiber_size = per_fiber_size;

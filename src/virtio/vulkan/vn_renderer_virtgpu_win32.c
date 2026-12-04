@@ -46,13 +46,14 @@ struct virtgpu_bo {
 
       HANDLE h;
    } /* resource */;
+
+   D3DKMT_HANDLE keyed_mutex;
+   D3DKMT_HANDLE legacy_fence;
+   uint64_t fence_value;
+
    uint32_t blob_flags; /* 3d resource if 0 */
    bool external;
 };
-
-#define VIRTUAL_CONTEXT_SUPPORT
-
-// #define INDEPENDENT_RENDER_CONTEXT
 
 struct virtgpu_sync {
    struct vn_renderer_sync base;
@@ -119,6 +120,10 @@ struct virtgpu_sync {
    X(PFND3DKMT_QUERYRESOURCEINFOFROMNTHANDLE,                                \
      query_resource_info_from_nt_handle,                                     \
      "D3DKMTQueryResourceInfoFromNtHandle")                                  \
+   X(PFND3DKMT_ACQUIREKEYEDMUTEX, acquire_keyed_mutex,                       \
+     "D3DKMTAcquireKeyedMutex")                                              \
+   X(PFND3DKMT_RELEASEKEYEDMUTEX, release_keyed_mutex,                       \
+     "D3DKMTReleaseKeyedMutex")                                              \
    X(PFND3DKMT_OPENRESOURCE, open_resource, "D3DKMTOpenResource")            \
    X(PFND3DKMT_OPENRESOURCEFROMNTHANDLE, open_resource_from_nt_handle,       \
      "D3DKMTOpenResourceFromNtHandle")                                       \
@@ -138,40 +143,15 @@ struct virtgpu_hw_queue {
     struct virtgpu_sync progress_fence;
 };
 
-struct virtgpu_exec_context_base {
+#define VIRTIO_WDDM_TIMELINE_COUNT 64
+#define MAX_COMMAND_SIZE           (4096 - 32)
+
+struct virtgpu_exec_context_virtual {
    union {
       D3DKMT_HANDLE kmt;
       HANDLE h;
    };
 };
-
-#ifdef VIRTUAL_CONTEXT_SUPPORT
-
-/* A driver with hardware queues takes every ring on one context with a
- * hardware queue.  Without them, each ring gets a context of its own on a
- * node of its own (wddm_hw.h), since dxgkrnl runs at most two submissions
- * of a context at a time.
- */
-#define MAX_COMMAND_SIZE           (4096 - 32)
-struct virtgpu_exec_context_virtual {
-   struct virtgpu_exec_context_base base;
-   // mtx_t lock;
-};
-#else
-#define VIRTIO_WDDM_TIMELINE_COUNT 64
-struct virtgpu_exec_context {
-   struct virtgpu_exec_context_base base;
-
-   void *cmd_buf;
-   size_t cmd_size;
-
-   D3DDDI_ALLOCATIONLIST *alloc_list;
-   size_t alloc_size;
-
-   D3DDDI_PATCHLOCATIONLIST *patch_list;
-   size_t patch_size;
-};
-#endif
 
 struct virtgpu {
    struct vn_renderer base;
@@ -193,20 +173,10 @@ struct virtgpu {
 
    struct virtgpu_sync *submission_fence;
    uint64_t pending_submission_value;
-#ifdef VIRTUAL_CONTEXT_SUPPORT
-   bool use_hw_queue;
+
    mtx_t hwq_submit_lock;
-   struct virtgpu_exec_context_virtual hw_ctx;
+   struct virtgpu_exec_context_virtual ctx;
    struct virtgpu_hw_queue hw_queue;
-#endif
-#ifndef INDEPENDENT_RENDER_CONTEXT
-#if defined(VIRTUAL_CONTEXT_SUPPORT)
-   struct virtgpu_exec_context_virtual ctx[VIRTIO_WDDM_RING_NODE_COUNT];
-#else
-   mtx_t ctx_lock;
-   struct virtgpu_exec_context ctx[64];
-#endif
-#endif
 
    struct {
       D3DKMT_HANDLE queue;
@@ -243,19 +213,7 @@ struct virtgpu {
    mtx_t win32_handle_import_mutex;
 
    struct vn_renderer_shmem_cache shmem_cache;
-
-   // bool supports_cross_device;
 };
-
-static inline bool
-virtgpu_uses_hw_queue(const struct virtgpu *gpu)
-{
-#ifdef VIRTUAL_CONTEXT_SUPPORT
-   return gpu->use_hw_queue;
-#else
-   return false;
-#endif
-}
 
 static inline NTSTATUS
 hr_to_nt(struct virtgpu *gpu, HRESULT hr)
@@ -280,18 +238,18 @@ hr_to_nt(struct virtgpu *gpu, HRESULT hr)
    }
 }
 
-#ifdef VIRTUAL_CONTEXT_SUPPORT
 static NTSTATUS
 virtgpu_ioctl_create_context_virtual(struct virtgpu *gpu,
-                                     unsigned node,
-                                     bool hw_queue,
-                                     struct virtgpu_exec_context_virtual *ctx)
+                                     unsigned engine,
+                                     struct virtgpu_exec_context_virtual *ctx,
+                                     bool hw_queue, bool synchronization_only)
 {
    if (gpu->ddicb != NULL) {
       D3DDDICB_CREATECONTEXTVIRTUAL context = {
-         .NodeOrdinal = node,
+         .NodeOrdinal = engine,
          .Flags = {
             .HwQueueSupported = hw_queue,
+            .SynchronizationOnly = synchronization_only,
          },
       };
       NTSTATUS status =
@@ -301,16 +259,17 @@ virtgpu_ioctl_create_context_virtual(struct virtgpu *gpu,
          return status;
       }
 
-      ctx->base.h = context.hContext;
+      ctx->h = context.hContext;
 
       return STATUS_SUCCESS;
    } else {
       D3DKMT_CREATECONTEXTVIRTUAL context = {
          .hDevice = gpu->d3dkmt.device,
-         .NodeOrdinal = node,
+         .NodeOrdinal = engine,
          .ClientHint = D3DKMT_CLIENTHINT_VULKAN,
          .Flags = {
             .HwQueueSupported = hw_queue,
+            .SynchronizationOnly = synchronization_only,
          },
       };
 
@@ -319,67 +278,12 @@ virtgpu_ioctl_create_context_virtual(struct virtgpu *gpu,
          return status;
       }
 
-      ctx->base.kmt = context.hContext;
+      ctx->kmt = context.hContext;
 
       return STATUS_SUCCESS;
    }
 }
-#else
-static NTSTATUS
-virtgpu_ioctl_create_context(struct virtgpu *gpu,
-                             struct virtgpu_exec_context *ctx)
-{
-   if (gpu->ddicb != NULL) {
-      D3DDDICB_CREATECONTEXT context = {};
-      NTSTATUS status =
-         hr_to_nt(gpu, gpu->ddicb->pKTCallbacks->pfnCreateContextCb(
-                          gpu->ddicb->hRTDevice, &context));
-      if (!NT_SUCCESS(status)) {
-         return status;
-      }
 
-      gpu->ddicb->hContext = context.hContext;
-
-      ctx->base.h = context.hContext;
-
-      ctx->cmd_buf = context.pCommandBuffer;
-      ctx->cmd_size = context.CommandBufferSize;
-
-      ctx->alloc_list = context.pAllocationList;
-      ctx->alloc_size = context.AllocationListSize;
-
-      ctx->patch_list = context.pPatchLocationList;
-      ctx->patch_size = context.PatchLocationListSize;
-
-      return STATUS_SUCCESS;
-   } else {
-      D3DKMT_CREATECONTEXT context = {
-         .hDevice = gpu->d3dkmt.device,
-         .ClientHint = D3DKMT_CLIENTHINT_VULKAN,
-      };
-
-      NTSTATUS status = gpu->d3dkmt.cb.create_context(&context);
-      if (!NT_SUCCESS(status)) {
-         return status;
-      }
-
-      ctx->base.kmt = context.hContext;
-
-      ctx->cmd_buf = context.pCommandBuffer;
-      ctx->cmd_size = context.CommandBufferSize;
-
-      ctx->alloc_list = context.pAllocationList;
-      ctx->alloc_size = context.AllocationListSize;
-
-      ctx->patch_list = context.pPatchLocationList;
-      ctx->patch_size = context.PatchLocationListSize;
-
-      return STATUS_SUCCESS;
-   }
-}
-#endif
-
-#ifdef VIRTUAL_CONTEXT_SUPPORT
 static NTSTATUS
 virtgpu_ioctl_create_hw_queue(struct virtgpu *gpu,
                               struct virtgpu_exec_context_virtual *ctx,
@@ -387,7 +291,7 @@ virtgpu_ioctl_create_hw_queue(struct virtgpu *gpu,
 {
    if (gpu->ddicb != NULL) {
       D3DDDICB_CREATEHWQUEUE create_hw_queue = {
-         .hHwContext = ctx->base.h,
+         .hHwContext = ctx->h,
       };
       NTSTATUS status =
          hr_to_nt(gpu, gpu->ddicb->pKTCallbacks->pfnCreateHwQueueCb(
@@ -404,7 +308,7 @@ virtgpu_ioctl_create_hw_queue(struct virtgpu *gpu,
       return STATUS_SUCCESS;
    } else {
       D3DKMT_CREATEHWQUEUE create_hw_queue = {
-         .hHwContext = ctx->base.kmt,
+         .hHwContext = ctx->kmt,
       };
       NTSTATUS status = gpu->d3dkmt.cb.create_hw_queue(&create_hw_queue);
       if (!NT_SUCCESS(status)) {
@@ -447,11 +351,10 @@ virtgpu_ioctl_destroy_hw_queue(struct virtgpu *gpu,
 
    return STATUS_SUCCESS;
 }
-#endif
 
 static NTSTATUS
 virtgpu_ioctl_destroy_context(struct virtgpu *gpu,
-                              struct virtgpu_exec_context_base *ctx)
+                              struct virtgpu_exec_context_virtual *ctx)
 {
    if (gpu->ddicb != NULL) {
       D3DDDICB_DESTROYCONTEXT destroy = {
@@ -544,7 +447,7 @@ virtgpu_ioctl_destroy_synchronization_object(struct virtgpu *gpu,
 static NTSTATUS
 virtgpu_ioctl_signal_synchronization_objects_from_gpu(
    struct virtgpu *gpu,
-   struct virtgpu_exec_context_base *ctx,
+   struct virtgpu_exec_context_virtual *ctx,
    D3DKMT_HANDLE *sync_objects,
    const uint64_t *values,
    uint32_t sync_count,
@@ -586,7 +489,7 @@ virtgpu_ioctl_signal_synchronization_objects_from_gpu(
 static NTSTATUS
 virtgpu_ioctl_wait_for_synchronization_objects_from_gpu(
    struct virtgpu *gpu,
-   struct virtgpu_exec_context_base *ctx,
+   struct virtgpu_exec_context_virtual *ctx,
    D3DKMT_HANDLE *sync_objects,
    const uint64_t *values,
    uint32_t sync_count)
@@ -613,7 +516,6 @@ virtgpu_ioctl_wait_for_synchronization_objects_from_gpu(
    }
 }
 
-#ifdef VIRTUAL_CONTEXT_SUPPORT
 static NTSTATUS
 virtgpu_ioctl_submit_signal_synchronization_objects_to_hw_queue(
    struct virtgpu *gpu,
@@ -684,7 +586,6 @@ virtgpu_ioctl_submit_wait_for_synchronization_objects_to_hw_queue(
       return gpu->d3dkmt.cb.submit_wait_for_sync_objects_to_hw_queue(&wait);
    }
 }
-#endif
 
 static NTSTATUS
 virtgpu_ioctl_signal_synchronization_object_from_cpu(struct virtgpu *gpu,
@@ -696,21 +597,21 @@ virtgpu_ioctl_signal_synchronization_object_from_cpu(struct virtgpu *gpu,
       if (allow_rewind) {
          /* This is stupid, but there doesn't seem to be another way */
          struct virtgpu_exec_context_virtual context = {};
-         NTSTATUS status = virtgpu_ioctl_create_context_virtual(
-            gpu, VIRTIO_WDDM_NODE_HW_QUEUE, virtgpu_uses_hw_queue(gpu),
-            &context);
+         NTSTATUS status = virtgpu_ioctl_create_context_virtual(gpu,
+            VIRTIO_WDDM_ENGINE_PAGING, &context, /* hw queue */ false,
+            /* synchronization only */ true);
          if (!NT_SUCCESS(status)) {
             vn_log(gpu->instance, "could create sync context: 0x%lx", status);
             return status;
          }
 
          status = virtgpu_ioctl_signal_synchronization_objects_from_gpu(
-            gpu, &context.base, &sync_object, &val, 1, true, false);
+            gpu, &context, &sync_object, &val, 1, true, false);
          if (!NT_SUCCESS(status)) {
             return status;
          }
 
-         return virtgpu_ioctl_destroy_context(gpu, &context.base);
+         return virtgpu_ioctl_destroy_context(gpu, &context);
       }
       D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {
          .ObjectCount = 1,
@@ -968,33 +869,6 @@ virtgpu_sync_reset(struct vn_renderer *renderer,
    struct virtgpu *gpu = (struct virtgpu *)renderer;
    struct virtgpu_sync *sync = (struct virtgpu_sync *)_sync;
 
-   if (gpu->ddicb != NULL) {
-      /* rewinding is not allowed in D3D UMD, we have to create a new syncobj */
-      virtgpu_ioctl_destroy_synchronization_object(gpu, sync->handle);
-      D3DDDI_SYNCHRONIZATIONOBJECTINFO2 sync_info = {
-         .Type = D3DDDI_MONITORED_FENCE,
-         .Flags = {
-            .NoGPUAccess = true,
-         },
-         .MonitoredFence = {
-            .InitialFenceValue = 0,
-         },
-      };
-
-      D3DKMT_HANDLE sync_object = 0;
-      NTSTATUS status = virtgpu_ioctl_create_synchronization_object2(
-         gpu, &sync_info, &sync_object);
-      if (!NT_SUCCESS(status)) {
-         vn_log(gpu->instance,
-                "failed to create monitored fence for reset: 0x%lx", status);
-         return VK_ERROR_UNKNOWN;
-      }
-      sync->handle = sync_object;
-      sync->value_map = sync_info.MonitoredFence.FenceValueCPUVirtualAddress;
-
-      return VK_SUCCESS;
-   }
-
    NTSTATUS status = virtgpu_ioctl_signal_synchronization_object_from_cpu(
       gpu, sync->handle, 0, true);
    if (!NT_SUCCESS(status)) {
@@ -1010,7 +884,6 @@ virtgpu_sync_read(struct vn_renderer *renderer,
                   struct vn_renderer_sync *_sync,
                   uint64_t *val)
 {
-   // struct virtgpu *gpu = (struct virtgpu *)renderer;
    struct virtgpu_sync *sync = (struct virtgpu_sync *)_sync;
 
    *val = p_atomic_read(sync->value_map);
@@ -1026,8 +899,8 @@ virtgpu_sync_write(struct vn_renderer *renderer,
    struct virtgpu *gpu = (struct virtgpu *)renderer;
    struct virtgpu_sync *sync = (struct virtgpu_sync *)_sync;
 
-   // Windows can't handle signal 1 if signal 2 is already in flight even when
-   // it's blocked by wait 1
+   // Windows can't handle signal 1 if signal 2 is already in flight, it's
+   // technically considered a rewind even when signal blocked by wait 1
    NTSTATUS status = virtgpu_ioctl_signal_synchronization_object_from_cpu(
       gpu, sync->handle, val, true);
    if (!NT_SUCCESS(status)) {
@@ -1049,26 +922,33 @@ virtgpu_sync_write(struct vn_renderer *renderer,
    return VK_SUCCESS;
 }
 
-#ifdef VIRTUAL_CONTEXT_SUPPORT
 static NTSTATUS
 virtgpu_ioctl_submit(struct virtgpu *gpu,
                      struct virtgpu_exec_context_virtual *ctx,
                      uint64_t cmd_buf,
                      size_t cmd_length,
                      void *priv,
-                     unsigned priv_size)
+                     unsigned priv_size,
+                     uint32_t num_primaries,
+                     D3DKMT_HANDLE *written_primaries)
 {
+   num_primaries = MIN2(num_primaries, D3DDDI_MAX_WRITTEN_PRIMARIES);
    if (gpu->ddicb != NULL) {
       D3DDDICB_SUBMITCOMMAND submit = {
          .Commands = cmd_buf,
          .CommandLength = cmd_length,
          .BroadcastContextCount = 1,
          .BroadcastContext = {
-            ctx->base.h,
+            ctx->h,
          },
          .pPrivateDriverData = priv,
          .PrivateDriverDataSize = priv_size,
+         .NumPrimaries = num_primaries,
       };
+
+      for (uint32_t i = 0; i < num_primaries; i++) {
+         submit.WrittenPrimaries[i] = written_primaries[i];
+      }
 
       return hr_to_nt(gpu, gpu->ddicb->pKTCallbacks->pfnSubmitCommandCb(
                               gpu->ddicb->hRTDevice, &submit));
@@ -1078,90 +958,32 @@ virtgpu_ioctl_submit(struct virtgpu *gpu,
          .CommandLength = cmd_length,
          .BroadcastContextCount = 1,
          .BroadcastContext = {
-            ctx->base.kmt,
+            ctx->kmt,
          },
          .pPrivateDriverData = priv,
          .PrivateDriverDataSize = priv_size,
+         .NumPrimaries = num_primaries,
       };
+
+      for (uint32_t i = 0; i < num_primaries; i++) {
+         submit.WrittenPrimaries[i] = written_primaries[i];
+      }
 
       return gpu->d3dkmt.cb.submit_command(&submit);
    }
 }
-#else
-static NTSTATUS
-virtgpu_ioctl_render(struct virtgpu *gpu,
-                     struct virtgpu_exec_context *ctx,
-                     unsigned cmd_offset,
-                     unsigned cmd_length,
-                     unsigned alloc_count,
-                     void *priv,
-                     unsigned priv_size)
-{
-   if (gpu->ddicb != NULL) {
-      D3DDDICB_RENDER render = {
-         .hContext = ctx->base.h,
-         .CommandOffset = cmd_offset,
-         .CommandLength = cmd_length,
-         .NumAllocations = alloc_count,
-         .NumPatchLocations = alloc_count,
-         .pPrivateDriverData = priv,
-         .PrivateDriverDataSize = priv_size,
-      };
 
-      NTSTATUS status = hr_to_nt(gpu, gpu->ddicb->pKTCallbacks->pfnRenderCb(
-                                         gpu->ddicb->hRTDevice, &render));
-
-      ctx->cmd_buf = render.pNewCommandBuffer;
-      ctx->cmd_size = render.NewCommandBufferSize;
-
-      ctx->alloc_list = render.pNewAllocationList;
-      ctx->alloc_size = render.NewAllocationListSize;
-
-      ctx->patch_list = render.pNewPatchLocationList;
-      ctx->patch_size = render.NewPatchLocationListSize;
-
-      return status;
-   } else {
-      D3DKMT_RENDER render = {
-         .hContext = ctx->base.kmt,
-         .CommandOffset = cmd_offset,
-         .CommandLength = cmd_length,
-         .AllocationCount = alloc_count,
-         .PatchLocationCount = alloc_count,
-         .pPrivateDriverData = priv,
-         .PrivateDriverDataSize = priv_size,
-      };
-
-      NTSTATUS status = gpu->d3dkmt.cb.render(&render);
-
-      ctx->cmd_buf = render.pNewCommandBuffer;
-      ctx->cmd_size = render.NewCommandBufferSize;
-
-      ctx->alloc_list = render.pNewAllocationList;
-      ctx->alloc_size = render.NewAllocationListSize;
-
-      ctx->patch_list = render.pNewPatchLocationList;
-      ctx->patch_size = render.NewPatchLocationListSize;
-
-      return status;
-   }
-}
-#endif
-
-#ifdef VIRTUAL_CONTEXT_SUPPORT
+/* Must synchronize submissions externally */
 static NTSTATUS
 virtgpu_ioctl_submit_to_hw_queue(struct virtgpu *gpu,
                                  struct virtgpu_hw_queue *hw_queue,
                                  uint64_t cmd_buf,
                                  size_t cmd_length,
                                  void *priv,
-                                 unsigned priv_size)
+                                 unsigned priv_size,
+                                 uint32_t num_primaries,
+                                 D3DKMT_HANDLE *written_primaries)
 {
-   NTSTATUS status = STATUS_SUCCESS;
-
-   // TODO: can we get away without a lock?
-   mtx_lock(&gpu->hwq_submit_lock);
-
    if (gpu->ddicb != NULL) {
       D3DDDICB_SUBMITCOMMANDTOHWQUEUE submit = {
          .hHwQueue = hw_queue->h,
@@ -1170,9 +992,11 @@ virtgpu_ioctl_submit_to_hw_queue(struct virtgpu *gpu,
          .CommandLength = cmd_length,
          .pPrivateDriverData = priv,
          .PrivateDriverDataSize = priv_size,
+         .NumPrimaries = num_primaries,
+         .WrittenPrimaries = written_primaries,
       };
 
-      status = hr_to_nt(gpu,
+      return hr_to_nt(gpu,
          gpu->ddicb->pKTCallbacks->pfnSubmitCommandToHwQueueCb(
             gpu->ddicb->hRTDevice, &submit));
    } else {
@@ -1183,16 +1007,13 @@ virtgpu_ioctl_submit_to_hw_queue(struct virtgpu *gpu,
          .CommandLength = cmd_length,
          .pPrivateDriverData = priv,
          .PrivateDriverDataSize = priv_size,
+         .NumPrimaries = num_primaries,
+         .WrittenPrimaries = written_primaries,
       };
 
-      status = gpu->d3dkmt.cb.submit_command_to_hw_queue(&submit);
+      return gpu->d3dkmt.cb.submit_command_to_hw_queue(&submit);
    }
-
-   mtx_unlock(&gpu->hwq_submit_lock);
-
-   return status;
 }
-#endif
 
 static NTSTATUS
 virtgpu_ioctl_query(struct virtgpu *gpu, void *priv, unsigned priv_size)
@@ -1253,7 +1074,7 @@ virtgpu_ioctl_pci_address(struct virtgpu *gpu,
 
 static NTSTATUS
 virtgpu_ioctl_escape(struct virtgpu *gpu,
-                     struct virtgpu_exec_context_base *ctx,
+                     struct virtgpu_exec_context_virtual *ctx,
                      void *priv,
                      size_t priv_size)
 {
@@ -1709,43 +1530,6 @@ virtgpu_init_shmem_blob_mem(ASSERTED struct virtgpu *gpu)
    gpu->shmem_blob_mem = VIRTIO_WDDM_BLOB_MEM_HOST3D;
 }
 
-#if defined(VIRTUAL_CONTEXT_SUPPORT) && !defined(INDEPENDENT_RENDER_CONTEXT)
-/* A driver without hardware queues refuses the context or the queue, and
- * each ring then gets a context of its own.
- */
-static bool
-virtgpu_init_hw_queue(struct virtgpu *gpu)
-{
-   NTSTATUS status = virtgpu_ioctl_create_context_virtual(
-      gpu, VIRTIO_WDDM_NODE_HW_QUEUE, true, &gpu->hw_ctx);
-   if (!NT_SUCCESS(status)) {
-      if (VN_DEBUG(INIT)) {
-         vn_log(gpu->instance, "no hw context (0x%lx), using one per ring",
-                status);
-      }
-      memset(&gpu->hw_ctx, 0, sizeof(gpu->hw_ctx));
-      return false;
-   }
-
-   status = virtgpu_ioctl_create_hw_queue(gpu, &gpu->hw_ctx, &gpu->hw_queue);
-   if (!NT_SUCCESS(status)) {
-      if (VN_DEBUG(INIT)) {
-         vn_log(gpu->instance,
-                "no hw queue (0x%lx), using one context per ring", status);
-      }
-      virtgpu_ioctl_destroy_context(gpu, &gpu->hw_ctx.base);
-      memset(&gpu->hw_ctx, 0, sizeof(gpu->hw_ctx));
-      memset(&gpu->hw_queue, 0, sizeof(gpu->hw_queue));
-      return false;
-   }
-
-   if (VN_DEBUG(INIT))
-      vn_log(gpu->instance, "created hw queue: 0x%x", gpu->hw_queue.kmt);
-
-   return true;
-}
-#endif
-
 static VkResult
 virtgpu_init_context(struct virtgpu *gpu)
 {
@@ -1756,13 +1540,13 @@ virtgpu_init_context(struct virtgpu *gpu)
          .tag =
             VIRTIO_WDDM_ESCAPE_CONTEXT_INIT_TAG,
          .capset_id = gpu->capset.id,
-         .num_rings = VIRTIO_WDDM_MAX_RINGS,
+         .num_rings = 64,
          .debug_name = "venus-win32",
       },
    };
 
    char full_path[PATH_MAX] = {};
-   GetModuleFileNameA(NULL, full_path, sizeof(full_path));
+   GetModuleFileNameA(NULL, full_path, sizeof(full_path) - 1);
    char *proc = strrchr(full_path, '\\');
    if (proc != NULL) {
       proc++;
@@ -1790,39 +1574,26 @@ virtgpu_init_context(struct virtgpu *gpu)
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
-#ifndef INDEPENDENT_RENDER_CONTEXT
-#if defined(VIRTUAL_CONTEXT_SUPPORT)
-   gpu->use_hw_queue = virtgpu_init_hw_queue(gpu);
-   if (gpu->use_hw_queue) {
-      gpu->max_timeline_count = VIRTIO_WDDM_MAX_RINGS;
-   } else {
-      STATIC_ASSERT(VIRTIO_WDDM_RING_NODE_COUNT <= VIRTIO_WDDM_MAX_RINGS);
-      gpu->max_timeline_count = VIRTIO_WDDM_RING_NODE_COUNT;
-      for (size_t i = 0; i < ARRAY_SIZE(gpu->ctx); i++) {
-         status = virtgpu_ioctl_create_context_virtual(
-            gpu, VIRTIO_WDDM_NODE_FIRST_RING + i, false, &gpu->ctx[i]);
-         if (!NT_SUCCESS(status)) {
-            if (VN_DEBUG(INIT)) {
-               vn_log(gpu->instance,
-                      "failed to create virtual context: 0x%lx", status);
-            }
-            return VK_ERROR_INITIALIZATION_FAILED;
-         }
+   status =
+      virtgpu_ioctl_create_context_virtual(gpu, VIRTIO_WDDM_ENGINE_GRAPHICS,
+         &gpu->ctx, /* hw queue */ true, /* synchronization only */ false);
+   if (!NT_SUCCESS(status)) {
+      if (VN_DEBUG(INIT)) {
+         vn_log(gpu->instance, "failed to create hw context: 0x%lx", status);
       }
+      return VK_ERROR_INITIALIZATION_FAILED;
    }
-#else
-   for (size_t i = 0; i < ARRAY_SIZE(gpu->ctx); i++) {
-      status = virtgpu_ioctl_create_context(gpu, &gpu->ctx[i]);
-      if (!NT_SUCCESS(status)) {
-         if (VN_DEBUG(INIT)) {
-            vn_log(gpu->instance, "failed to create physical context: 0x%lx",
-                   status);
-         }
-         return VK_ERROR_INITIALIZATION_FAILED;
+   status =
+      virtgpu_ioctl_create_hw_queue(gpu, &gpu->ctx, &gpu->hw_queue);
+   if (!NT_SUCCESS(status)) {
+      if (VN_DEBUG(INIT)) {
+         vn_log(gpu->instance, "failed to create hw queue: 0x%lx", status);
       }
+      return VK_ERROR_INITIALIZATION_FAILED;
    }
-#endif
-#endif
+   if (VN_DEBUG(INIT)) {
+      vn_log(gpu->instance, "created hw queue: 0x%x", gpu->hw_queue.kmt);
+   }
 
    status = virtgpu_ioctl_create_paging_queue(gpu);
    if (!NT_SUCCESS(status)) {
@@ -1878,36 +1649,14 @@ virtgpu_init_params(struct virtgpu *gpu)
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
-   if (info.tag != VIRTIO_WDDM_ADAPTER_INFO_TAG || !info.supports_3d ||
-       !info.has_shmem) {
-      if (VN_DEBUG(INIT)) {
-         vn_log(gpu->instance, "no venus support in this driver");
-      }
-      return VK_ERROR_INITIALIZATION_FAILED;
-   }
+   assert(info.capset_mask & VIRTIO_WDDM_CAPSET_MASK_VENUS);
 
    /* Don't care for VIRTGPU_BLOB_MEM_GUEST_VRAM since this driver is mainly
     * developed for QEMU, but whoever needs it may feel free to implement this
     */
-   if (info.has_shmem) {
-      gpu->bo_blob_mem = VIRTIO_WDDM_BLOB_MEM_HOST3D;
-   } else {
-      if (VN_DEBUG(INIT)) {
-         vn_log(
-            gpu->instance,
-            "driver does not support the required host-visible shmem region");
-      }
-      return VK_ERROR_INITIALIZATION_FAILED;
-   }
+   gpu->bo_blob_mem = VIRTIO_WDDM_BLOB_MEM_HOST3D;
 
-   /* Don't care about cross-device */
-   // gpu->supports_cross_device = false;
-
-#if defined(VIRTUAL_CONTEXT_SUPPORT) && defined(INDEPENDENT_RENDER_CONTEXT)
-   gpu->max_timeline_count = VIRTIO_WDDM_RING_NODE_COUNT;
-#elif !defined(VIRTUAL_CONTEXT_SUPPORT)
    gpu->max_timeline_count = VIRTIO_WDDM_TIMELINE_COUNT;
-#endif
 
    status = virtgpu_ioctl_pci_address(
       gpu, &gpu->pci_bus_info.domain, &gpu->pci_bus_info.bus,
@@ -1955,8 +1704,7 @@ virtgpu_adapter_has_venus(struct virtgpu *gpu, D3DKMT_HANDLE adapter)
    if (!NT_SUCCESS(status))
       return false;
 
-   return info.tag == VIRTIO_WDDM_ADAPTER_INFO_TAG && info.supports_3d &&
-          info.has_shmem &&
+   return info.tag == VIRTIO_WDDM_ADAPTER_INFO_TAG &&
           (info.capset_mask & VIRTIO_WDDM_CAPSET_MASK_VENUS);
 }
 
@@ -2025,6 +1773,20 @@ virtgpu_find_adapter(struct virtgpu *gpu)
    gpu->d3dkmt.luid = adapters.pAdapters[virtio_index].AdapterLuid;
    free(adapters.pAdapters);
 
+   VIRTIO_WDDM_AdapterInfo info = { 0 };
+   status = virtgpu_ioctl_query(gpu, &info, sizeof(info));
+   if (!NT_SUCCESS(status)) {
+       vn_log(gpu->instance, "failed to query adapter info for adapter %zd (LUID %lx-%lx)", virtio_index,
+             gpu->d3dkmt.luid.HighPart, gpu->d3dkmt.luid.LowPart);
+       virtgpu_ioctl_close_adapter(gpu);
+       return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   if ((info.capset_mask & VIRTIO_WDDM_CAPSET_MASK_VENUS) == 0) {
+       virtgpu_ioctl_close_adapter(gpu);
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+
    if (VN_DEBUG(INIT)) {
       vn_log(gpu->instance, "using adapter %zd (LUID %lx-%lx)", virtio_index,
              gpu->d3dkmt.luid.HighPart, gpu->d3dkmt.luid.LowPart);
@@ -2081,9 +1843,8 @@ virtgpu_open(struct virtgpu *gpu, void *info)
    }
 
    NTSTATUS status = virtgpu_ioctl_create_device(gpu);
-   if (!NT_SUCCESS(status)) {
+   if (!NT_SUCCESS(status))
       return VK_ERROR_DEVICE_LOST;
-   }
 
    return VK_SUCCESS;
 }
@@ -2193,6 +1954,8 @@ virtgpu_ioctl_open_resource_from_nt_handle(struct virtgpu *gpu,
                                            HANDLE nt_handle,
                                            D3DKMT_HANDLE *alloc,
                                            D3DKMT_HANDLE *resource,
+                                           D3DKMT_HANDLE *keyed_mutex,
+                                           D3DKMT_HANDLE *legacy_fence,
                                            VIRTIO_WDDM_ResourceInfo *info)
 {
    assert(gpu->ddicb == NULL);
@@ -2257,19 +2020,10 @@ virtgpu_ioctl_open_resource_from_nt_handle(struct virtgpu *gpu,
    const VIRTIO_WDDM_CreateAllocation *alloc_priv =
       alloc_list[0].pPrivateDriverData;
 
-   /* TODO: we'd need syncobj import for this and I don't see a reasonable way
-    * to implement that... Maybe we could get away with CPU waits?
-    * Or maybe create host timeline semaphore and submit vkSignalSemaphore via
-    * vq with guest hSyncObject wait?
-    *
-    * hSyncObject is a legacy fence, so we can't really handle it as a monitored
-    * fence
-    */
-   assert(open.hKeyedMutex == 0 && open.hSyncObject == 0);
-   assert(alloc_priv->res_id != 0);
-
    *alloc = alloc_list[0].hAllocation;
    *resource = open.hResource;
+   *keyed_mutex = open.hKeyedMutex;
+   *legacy_fence = open.hSyncObject;
    *info = (VIRTIO_WDDM_ResourceInfo) {
       .tag = VIRTIO_WDDM_ESCAPE_RESOURCE_INFO_TAG,
       .handle = *alloc,
@@ -2279,6 +2033,37 @@ virtgpu_ioctl_open_resource_from_nt_handle(struct virtgpu *gpu,
 end:
    free(data);
    return status;
+}
+
+static NTSTATUS
+virtgpu_ioctl_acquire_keyed_mutex(struct virtgpu *gpu, struct virtgpu_bo *bo,
+                                  uint64_t key, uint32_t timeout_ms)
+{
+   LARGE_INTEGER timeout = {
+      .QuadPart = timeout_ms * (int64_t) -10000,
+   };
+
+   D3DKMT_ACQUIREKEYEDMUTEX acquire = {
+      .hKeyedMutex = bo->keyed_mutex,
+      .Key = key,
+      .pTimeout = timeout_ms != INFINITE ? &timeout : NULL,
+   };
+   NTSTATUS status = gpu->d3dkmt.cb.acquire_keyed_mutex(&acquire);
+   if (status == STATUS_SUCCESS)
+      bo->fence_value = acquire.FenceValue;
+   return status;
+}
+
+static NTSTATUS
+virtgpu_ioctl_release_keyed_mutex(struct virtgpu *gpu, struct virtgpu_bo *bo,
+                                  uint64_t key)
+{
+   D3DKMT_RELEASEKEYEDMUTEX release = {
+      .hKeyedMutex = bo->keyed_mutex,
+      .Key = key,
+      .FenceValue = bo->fence_value,
+   };
+   return gpu->d3dkmt.cb.release_keyed_mutex(&release);
 }
 
 static VkResult
@@ -2298,7 +2083,7 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
 
    mtx_lock(&gpu->win32_handle_import_mutex);
 
-   D3DKMT_HANDLE alloc = 0, kmt_local = 0;
+   D3DKMT_HANDLE alloc = 0, kmt_local = 0, keyed_mutex = 0, fence = 0;
    HANDLE res_h = NULL;
 
    const VkD3DDDIOpenResourceMESA *d3d_open =
@@ -2320,7 +2105,7 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
       }
    } else {
       status = virtgpu_ioctl_open_resource_from_nt_handle(
-         gpu, handle, &alloc, &kmt_local, &res_info);
+         gpu, handle, &alloc, &kmt_local, &keyed_mutex, &fence, &res_info);
       if (!NT_SUCCESS(status)) {
          vn_log(gpu->instance,
                 "failed to open resource from nt handle: 0x%lx", status);
@@ -2409,11 +2194,15 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
        */
       vn_refcount_fetch_add_relaxed(&bo->base.refcount, 1);
    } else {
-      *bo = (struct virtgpu_bo){
+      *bo = (struct virtgpu_bo) {
          .base = {
             .refcount = VN_REFCOUNT_INIT(1),
             .res_id = res_info.info.res_id,
             .mmap_size = mmap_size,
+            .blob_size =
+               res_info.info.base.tag == VIRTIO_WDDM_ALLOCATE_BLOB_TAG
+                  ? res_info.info.base.blob.size
+                  : 0,
          },
          .alloc = alloc,
          .blob_flags = blob_flags,
@@ -2429,6 +2218,9 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
       bo->kmt.local = kmt_local;
    }
 
+   bo->keyed_mutex = keyed_mutex;
+   bo->legacy_fence = fence;
+
    mtx_unlock(&gpu->win32_handle_import_mutex);
 
    *out_bo = &bo->base;
@@ -2438,6 +2230,65 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
 fail:
    mtx_unlock(&gpu->win32_handle_import_mutex);
    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+}
+
+static inline VkResult
+virtgpu_bo_acquire(struct vn_renderer *renderer, struct vn_renderer_bo *bo_,
+                   uint64_t key, uint32_t timeout)
+{
+   struct virtgpu *gpu = (struct virtgpu *)renderer;
+   struct virtgpu_bo *bo = (struct virtgpu_bo *)bo_;
+
+   assert(gpu->ddicb == NULL);
+   assert(bo->keyed_mutex != 0 && bo->legacy_fence != 0);
+
+   NTSTATUS status = virtgpu_ioctl_acquire_keyed_mutex(gpu, bo, key, timeout);
+   if (status == STATUS_TIMEOUT)
+      return VK_TIMEOUT;
+   if (!NT_SUCCESS(status)) {
+      vn_log(gpu->instance, "failed to acquire keyed mutex: %lx", status);
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   status = virtgpu_ioctl_submit_wait_for_synchronization_objects_to_hw_queue(
+      gpu, &gpu->hw_queue, &bo->legacy_fence, &bo->fence_value, 1);
+
+   if (!NT_SUCCESS(status)) {
+      vn_log(gpu->instance,
+             "failed to submit wait for keyed mutex: 0x%lx", status);
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   return VK_SUCCESS;
+}
+
+static inline VkResult
+virtgpu_bo_release(struct vn_renderer *renderer, struct vn_renderer_bo *bo_,
+                   uint64_t key)
+{
+   struct virtgpu *gpu = (struct virtgpu *)renderer;
+   struct virtgpu_bo *bo = (struct virtgpu_bo *)bo_;
+
+   assert(gpu->ddicb == NULL);
+   assert(bo->keyed_mutex != 0 && bo->legacy_fence != 0);
+
+   bo->fence_value++;
+   NTSTATUS status = virtgpu_ioctl_release_keyed_mutex(gpu, bo, key);
+   if (!NT_SUCCESS(status)) {
+      vn_log(gpu->instance, "failed to release keyed mutex: %lx", status);
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   status = virtgpu_ioctl_submit_signal_synchronization_objects_to_hw_queue(
+      gpu, &gpu->hw_queue, &bo->legacy_fence, &bo->fence_value, 1,
+      /* rewind */ false, /* signal at submission */ false);
+   if (!NT_SUCCESS(status)) {
+      vn_log(gpu->instance,
+             "failed to submit signal for keyed mutex: 0x%lx", status);
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -2603,7 +2454,7 @@ virtgpu_bo_create_from_device_memory(
 
       if (is_image_2d && format != 0) {
          if (is_linear || has_mod) {
-         /* Assume single plane */
+            /* Assume single plane */
             VkImageSubresource sub_res = {
                .aspectMask = is_linear ? VK_IMAGE_ASPECT_COLOR_BIT
                                        : VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
@@ -2706,6 +2557,7 @@ virtgpu_bo_create_from_device_memory(
          .refcount = VN_REFCOUNT_INIT(1),
          .res_id = alloc_priv.create.res_id,
          .mmap_size = size,
+         .blob_size = real_size,
       },
       .alloc = alloc,
       .blob_flags = blob_flags,
@@ -2969,55 +2821,46 @@ virtgpu_wait(struct vn_renderer *renderer,
       goto end;
    } else if (async_event) {
       res = sync_wait(async_event, timeout);
+      CloseHandle(async_event);
    }
 end:
    STACK_ARRAY_FINISH(sync_objects);
    return res;
 }
 
-/* With a hardware queue, ctx is NULL and the batch goes to hw_queue. */
 static VkResult
 virtgpu_submit_batch(struct virtgpu *gpu,
-#ifdef VIRTUAL_CONTEXT_SUPPORT
-                     struct virtgpu_exec_context_virtual *ctx,
                      struct virtgpu_hw_queue *hw_queue,
-#else
-                     struct virtgpu_exec_context *ctx,
-#endif
                      const struct vn_renderer_submit_batch *batch,
-                     bool escape,
                      bool syncobj_wait)
 {
    VkResult ret = VK_SUCCESS;
    NTSTATUS status = STATUS_SUCCESS;
-#ifndef VIRTUAL_CONTEXT_SUPPORT
-   const void *hw_queue = NULL;
-#endif
 
    STACK_ARRAY(D3DKMT_HANDLE, sync_objects, batch->sync_count);
    if (!sync_objects)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   for (size_t i = 0; i < batch->sync_count; i++) {
+   for (uint32_t i = 0; i < batch->sync_count; i++) {
       assert(batch->sync_values[i] != 0);
       struct virtgpu_sync *sync = (struct virtgpu_sync *)batch->syncs[i];
       sync_objects[i] = sync->handle;
    }
 
+   STACK_ARRAY(D3DKMT_HANDLE, written_primaries, batch->bo_count);
+   if (!written_primaries) {
+      STACK_ARRAY_FINISH(sync_objects);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   for (uint32_t i = 0; i < batch->bo_count; i++) {
+      struct virtgpu_bo *bo = (struct virtgpu_bo *)batch->bos[i];
+      written_primaries[i] = bo->alloc;
+   }
+
    if (syncobj_wait && batch->sync_count > 0) {
-#ifdef VIRTUAL_CONTEXT_SUPPORT
-      if (hw_queue) {
-         status =
-            virtgpu_ioctl_submit_wait_for_synchronization_objects_to_hw_queue(
-               gpu, hw_queue, sync_objects, batch->sync_values,
-               batch->sync_count);
-      } else
-#endif
-      {
-         status = virtgpu_ioctl_wait_for_synchronization_objects_from_gpu(
-            gpu, &ctx->base, sync_objects, batch->sync_values,
-            batch->sync_count);
-      }
+      status = virtgpu_ioctl_submit_wait_for_synchronization_objects_to_hw_queue(
+         gpu, hw_queue, sync_objects, batch->sync_values, batch->sync_count);
       if (!NT_SUCCESS(status)) {
          vn_log(gpu->instance, "failed to wait: 0x%lx", status);
          ret = VK_ERROR_DEVICE_LOST;
@@ -3025,110 +2868,11 @@ virtgpu_submit_batch(struct virtgpu *gpu,
       }
    }
 
-   /* Contexts of their own may run in any order: keep the order of the
-    * submissions with a fence they wait on and signal in turn.
-    */
-   const bool ordered = !hw_queue && !escape;
-   uint64_t next_submission_value = 0, current_submission_value;
-   if (ordered) {
-      next_submission_value = p_atomic_inc_return(&gpu->pending_submission_value);
-      current_submission_value = next_submission_value - 1;
-
-      status = virtgpu_ioctl_wait_for_synchronization_objects_from_gpu(
-         gpu, &ctx->base, &gpu->submission_fence->handle,
-         &current_submission_value, 1);
-      if (!NT_SUCCESS(status)) {
-         vn_log(gpu->instance, "failed to wait for submission: 0x%lx", status);
-         ret = VK_ERROR_DEVICE_LOST;
-         goto end;
-      }
-   }
-
-#ifdef VIRTUAL_CONTEXT_SUPPORT
    assert(batch->cs_size <= MAX_COMMAND_SIZE);
-   // FIXME: empty command is somehow valid?
-   // assert(batch->cs_size > 0);
 
-   if (hw_queue) {
-      /* dxgkrnl will ignore zero-sized submissions and break KMD assumptions */
-      if (batch->cs_size > 0) {
-         /* Submit via SubmitCommandToHwQueue */
-         struct {
-            VIRTIO_WDDM_SubmitCommand submit;
-            VIRTIO_WDDM_CommandHeader hdr;
-            uint8_t command[MAX_COMMAND_SIZE];
-         } submit_priv;
-
-         submit_priv.submit.tag = VIRTIO_WDDM_SUBMIT_COMMAND_VIRTUAL_TAG;
-         submit_priv.hdr.id = VIRTIO_WDDM_COMMAND_ID_SUBMIT;
-         submit_priv.hdr.flags = VIRTIO_WDDM_COMMAND_FLAG_RING_IDX;
-         submit_priv.hdr.ring = batch->ring_idx;
-         submit_priv.hdr.size = batch->cs_size;
-
-         memcpy(submit_priv.command, batch->cs_data, batch->cs_size);
-
-         const size_t submit_priv_size = sizeof(submit_priv.submit) +
-                                         sizeof(submit_priv.hdr) +
-                                         batch->cs_size;
-         status = virtgpu_ioctl_submit_to_hw_queue(
-            gpu, hw_queue, 0, batch->cs_size, &submit_priv, submit_priv_size);
-         if (!NT_SUCCESS(status)) {
-            vn_log(gpu->instance, "failed to submit command: 0x%lx", status);
-            ret = VK_ERROR_DEVICE_LOST;
-            goto end;
-         }
-      }
-   } else if (escape) {
-      /* Submit via vendor Escape */
-      struct {
-         VIRTIO_WDDM_ExecBuffer exec_buf;
-         VIRTIO_WDDM_CommandHeader hdr;
-         uint8_t command[MAX_COMMAND_SIZE];
-      } escape_priv;
-
-      escape_priv.exec_buf.tag = VIRTIO_WDDM_ESCAPE_EXEC_BUF_TAG;
-      escape_priv.hdr.id = VIRTIO_WDDM_COMMAND_ID_SUBMIT;
-      escape_priv.hdr.flags = VIRTIO_WDDM_COMMAND_FLAG_RING_IDX;
-      escape_priv.hdr.ring = batch->ring_idx;
-      escape_priv.hdr.size = batch->cs_size;
-
-      memcpy(escape_priv.command, batch->cs_data, batch->cs_size);
-
-      status =
-         virtgpu_ioctl_escape(gpu, &ctx->base, &escape_priv,
-                              sizeof(escape_priv.exec_buf) +
-                                 sizeof(escape_priv.hdr) + batch->cs_size);
-      if (!NT_SUCCESS(status)) {
-         vn_log(gpu->instance, "failed to submit fenced command: 0x%lx",
-                status);
-         ret = VK_ERROR_DEVICE_LOST;
-         goto end;
-      }
-
-      struct {
-         VIRTIO_WDDM_SubmitCommand submit;
-         VIRTIO_WDDM_CommandHeader hdr;
-         uint64_t fence_id;
-      } submit_priv = {
-         .submit = {
-            .tag = VIRTIO_WDDM_SUBMIT_COMMAND_VIRTUAL_TAG,
-         },
-         .hdr = {
-            .id = VIRTIO_WDDM_COMMAND_ID_FENCE,
-            .size = sizeof(submit_priv.fence_id),
-         },
-         .fence_id = escape_priv.exec_buf.fence_id,
-      };
-
-      status = virtgpu_ioctl_submit(gpu, ctx, 0, batch->cs_size, &submit_priv,
-                                    sizeof(submit_priv));
-      if (!NT_SUCCESS(status)) {
-         vn_log(gpu->instance, "failed to submit command: 0x%lx", status);
-         ret = VK_ERROR_DEVICE_LOST;
-         goto end;
-      }
-   } else {
-      /* Submit via SubmitCommand */
+   /* dxgkrnl will ignore zero-sized submissions and break KMD assumptions */
+   if (batch->cs_size > 0) {
+      /* Submit via SubmitCommandToHwQueue */
       struct {
          VIRTIO_WDDM_SubmitCommand submit;
          VIRTIO_WDDM_CommandHeader hdr;
@@ -3146,38 +2890,12 @@ virtgpu_submit_batch(struct virtgpu *gpu,
       const size_t submit_priv_size =
          sizeof(submit_priv.submit) + sizeof(submit_priv.hdr) + batch->cs_size;
       status =
-         virtgpu_ioctl_submit(gpu, ctx, 0, batch->cs_size, &submit_priv,
-                              submit_priv_size);
+         virtgpu_ioctl_submit_to_hw_queue(gpu, hw_queue, 0,
+                                          batch->cs_size, &submit_priv,
+                                          submit_priv_size, batch->bo_count,
+                                          written_primaries);
       if (!NT_SUCCESS(status)) {
          vn_log(gpu->instance, "failed to submit command: 0x%lx", status);
-         ret = VK_ERROR_DEVICE_LOST;
-         goto end;
-      }
-   }
-#else
-   VIRTIO_WDDM_CommandHeader *hdr = ctx->cmd_buf;
-   hdr->id = VIRTIO_WDDM_COMMAND_ID_SUBMIT;
-   hdr->flags = VIRTIO_WDDM_COMMAND_FLAG_RING_IDX;
-   hdr->ring = batch->ring_idx;
-   hdr->size = batch->cs_size;
-
-   assert(batch->cs_size + sizeof(*hdr) <= ctx->cmd_size);
-   memcpy(ctx->cmd_buf + sizeof(*hdr), batch->cs_data, batch->cs_size);
-
-   status = virtgpu_ioctl_render(gpu, ctx, 0, sizeof(*hdr) + batch->cs_size,
-                                 0, NULL, 0);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to render: 0x%lx", status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
-#endif
-   if (ordered) {
-      status = virtgpu_ioctl_signal_synchronization_objects_from_gpu(gpu,
-         &ctx->base, &gpu->submission_fence->handle, &next_submission_value, 1,
-         /* rewind */ false, /* signal at submission */ true);
-      if (!NT_SUCCESS(status)) {
-         vn_log(gpu->instance, "failed to signal for submission: 0x%lx", status);
          ret = VK_ERROR_DEVICE_LOST;
          goto end;
       }
@@ -3186,22 +2904,9 @@ virtgpu_submit_batch(struct virtgpu *gpu,
    if (!syncobj_wait && batch->sync_count > 0) {
       // TODO: handle more syncs
       assert(batch->sync_count <= 32);
-
-#ifdef VIRTUAL_CONTEXT_SUPPORT
-      if (hw_queue) {
-         status =
-            virtgpu_ioctl_submit_signal_synchronization_objects_to_hw_queue(
-               gpu, hw_queue, sync_objects, batch->sync_values,
-               batch->sync_count, /* rewind */ false,
-               /* signal at submission */ false);
-      } else
-#endif
-      {
-         status = virtgpu_ioctl_signal_synchronization_objects_from_gpu(
-            gpu, &ctx->base, sync_objects, batch->sync_values,
-            batch->sync_count, /* rewind */ false,
-            /* signal at submission */ false);
-      }
+      status = virtgpu_ioctl_submit_signal_synchronization_objects_to_hw_queue(
+         gpu, hw_queue, sync_objects, batch->sync_values, batch->sync_count,
+         /* rewind */ false, /* signal at submission */ false);
       if (!NT_SUCCESS(status)) {
          vn_log(gpu->instance, "failed to signal: 0x%lx", status);
          ret = VK_ERROR_DEVICE_LOST;
@@ -3221,64 +2926,10 @@ virtgpu_submit(struct vn_renderer *renderer,
    struct virtgpu *gpu = (struct virtgpu *)renderer;
    VkResult ret = VK_SUCCESS;
 
-#if defined(VIRTUAL_CONTEXT_SUPPORT) && defined(INDEPENDENT_RENDER_CONTEXT)
-   struct virtgpu_exec_context_virtual ctx = {};
-   NTSTATUS status = virtgpu_ioctl_create_context_virtual(
-      gpu, VIRTIO_WDDM_NODE_FIRST_RING + batch->ring_idx, false, &ctx);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to create independent context: 0x%lx",
-             status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
+   mtx_lock(&gpu->hwq_submit_lock);
+   ret = virtgpu_submit_batch(gpu, &gpu->hw_queue, batch, false);
+   mtx_unlock(&gpu->hwq_submit_lock);
 
-   ret = virtgpu_submit_batch(gpu, &ctx, NULL, batch,
-                              !VN_PERF(NO_ASYNC_QUEUE_SUBMIT), false);
-
-   status = virtgpu_ioctl_destroy_context(gpu, &ctx.base);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to destroy context: 0x%lx", status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
-end:
-#elif defined(VIRTUAL_CONTEXT_SUPPORT)
-   if (gpu->use_hw_queue) {
-      ret =
-         virtgpu_submit_batch(gpu, NULL, &gpu->hw_queue, batch, false, false);
-   } else {
-      assert(batch->ring_idx < ARRAY_SIZE(gpu->ctx));
-      ret = virtgpu_submit_batch(gpu, &gpu->ctx[batch->ring_idx], NULL, batch,
-                                 !VN_PERF(NO_ASYNC_QUEUE_SUBMIT), false);
-   }
-#elif defined(INDEPENDENT_RENDER_CONTEXT)
-   struct virtgpu_exec_context ctx = {};
-   NTSTATUS status = virtgpu_ioctl_create_context(gpu, &ctx);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to create independent context: 0x%lx",
-             status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
-
-   ret = virtgpu_submit_batch(gpu, &ctx, batch, !VN_PERF(NO_ASYNC_QUEUE_SUBMIT),
-                              false);
-
-   status = virtgpu_ioctl_destroy_context(gpu, &ctx);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to destroy context: 0x%lx", status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
-end:
-#else
-   mtx_lock(&gpu->ctx_lock);
-   size_t c = batch->ring_idx;
-   assert(c <= ARRAY_SIZE(gpu->ctx));
-   ret = virtgpu_submit_batch(gpu, &gpu->ctx[c], batch,
-                              !VN_PERF(NO_ASYNC_QUEUE_SUBMIT), false);
-   mtx_unlock(&gpu->ctx_lock);
-#endif
    return ret;
 }
 
@@ -3306,61 +2957,10 @@ virtgpu_submit_wait(struct vn_renderer *renderer,
    struct virtgpu *gpu = (struct virtgpu *)renderer;
    VkResult ret = VK_SUCCESS;
 
-#if defined(VIRTUAL_CONTEXT_SUPPORT) && defined(INDEPENDENT_RENDER_CONTEXT)
-   struct virtgpu_exec_context_virtual ctx = {};
-   NTSTATUS status = virtgpu_ioctl_create_context_virtual(
-      gpu, VIRTIO_WDDM_NODE_FIRST_RING + batch->ring_idx, false, &ctx);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to create independent context: 0x%lx",
-             status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
+   mtx_lock(&gpu->hwq_submit_lock);
+   ret = virtgpu_submit_batch(gpu, &gpu->hw_queue, batch, true);
+   mtx_unlock(&gpu->hwq_submit_lock);
 
-   ret = virtgpu_submit_batch(gpu, &ctx, NULL, batch, false, true);
-
-   status = virtgpu_ioctl_destroy_context(gpu, &ctx.base);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to destroy context: 0x%lx", status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
-end:
-#elif defined(VIRTUAL_CONTEXT_SUPPORT)
-   if (gpu->use_hw_queue) {
-      ret =
-         virtgpu_submit_batch(gpu, NULL, &gpu->hw_queue, batch, false, true);
-   } else {
-      assert(batch->ring_idx < ARRAY_SIZE(gpu->ctx));
-      ret = virtgpu_submit_batch(gpu, &gpu->ctx[batch->ring_idx], NULL, batch,
-                                 false, true);
-   }
-#elif defined(INDEPENDENT_RENDER_CONTEXT)
-   struct virtgpu_exec_context ctx = {};
-   NTSTATUS status = virtgpu_ioctl_create_context(gpu, &ctx);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to create independent context: 0x%lx",
-             status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
-
-   ret = virtgpu_submit_batch(gpu, &ctx, batch, false, true);
-
-   status = virtgpu_ioctl_destroy_context(gpu, &ctx);
-   if (!NT_SUCCESS(status)) {
-      vn_log(gpu->instance, "failed to destroy context: 0x%lx", status);
-      ret = VK_ERROR_DEVICE_LOST;
-      goto end;
-   }
-end:
-#else
-   mtx_lock(&gpu->ctx_lock);
-   size_t c = batch->ring_idx;
-   assert(c <= ARRAY_SIZE(gpu->ctx));
-   ret = virtgpu_submit_batch(gpu, &gpu->ctx[c], batch, false, true);
-   mtx_unlock(&gpu->ctx_lock);
-#endif
    return ret;
 }
 
@@ -3417,6 +3017,7 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
        * ID3D11DeviceContext4_Wait, so we need to roundtrip
        */
       info->needs_implicit_queue_sync = true;
+      info->has_keyed_mutex = false;
       info->id.has_luid = true;
       info->id.node_mask = 1; /* TODO D3D12 interop*/
       memcpy(info->id.luid, &gpu->ddicb->AdapterLuid, VK_LUID_SIZE);
@@ -3426,6 +3027,7 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
          vn_log(gpu->instance,
                 "no D3D11 driver on the adapter, using sw wsi");
       info->needs_implicit_queue_sync = false;
+      info->has_keyed_mutex = true;
       info->id.has_luid = true;
       info->id.node_mask = 1; /* TODO D3D12 interop*/
       static_assert(
@@ -3445,24 +3047,11 @@ virtgpu_destroy(struct vn_renderer *renderer,
      virtgpu_sync_destroy(&gpu->base, &gpu->submission_fence->base);
 
    vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
-
-#ifndef INDEPENDENT_RENDER_CONTEXT
-#if defined(VIRTUAL_CONTEXT_SUPPORT)
-   for (size_t i = 0; i < ARRAY_SIZE(gpu->ctx); i++) {
-      if (gpu->ctx[i].base.h)
-         virtgpu_ioctl_destroy_context(gpu, &gpu->ctx[i].base);
-   }
+   if (gpu->ctx.h)
+      virtgpu_ioctl_destroy_context(gpu, &gpu->ctx);
    if (gpu->hw_queue.h)
       virtgpu_ioctl_destroy_hw_queue(gpu, &gpu->hw_queue);
-   if (gpu->hw_ctx.base.h)
-      virtgpu_ioctl_destroy_context(gpu, &gpu->hw_ctx.base);
-#else
-   for (size_t i = 0; i < ARRAY_SIZE(gpu->ctx); i++) {
-      if (gpu->ctx[i].base.h)
-         virtgpu_ioctl_destroy_context(gpu, &gpu->ctx[i].base);
-   }
-#endif
-#endif
+   mtx_destroy(&gpu->hwq_submit_lock);
    if (gpu->d3dkmt.device)
       virtgpu_ioctl_destroy_device(gpu);
    if (gpu->d3dkmt.adapter)
@@ -3471,14 +3060,6 @@ virtgpu_destroy(struct vn_renderer *renderer,
       FreeLibrary(gpu->d3dkmt.lib);
 
    mtx_destroy(&gpu->win32_handle_import_mutex);
-#ifdef VIRTUAL_CONTEXT_SUPPORT
-   mtx_destroy(&gpu->hwq_submit_lock);
-#endif
-#ifndef VIRTUAL_CONTEXT_SUPPORT
-#ifndef INDEPENDENT_RENDER_CONTEXT
-   mtx_destroy(&gpu->ctx_lock);
-#endif
-#endif
 
    util_sparse_array_finish(&gpu->shmem_array);
    util_sparse_array_finish(&gpu->bo_array);
@@ -3497,12 +3078,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
    util_sparse_array_init(&gpu->bo_array, sizeof(struct virtgpu_bo), 1024);
 
    mtx_init(&gpu->win32_handle_import_mutex, mtx_plain);
-
-#if !defined(VIRTUAL_CONTEXT_SUPPORT) && !defined(INDEPENDENT_RENDER_CONTEXT)
-   mtx_init(&gpu->ctx_lock, mtx_plain);
-#elif defined(VIRTUAL_CONTEXT_SUPPORT)
    mtx_init(&gpu->hwq_submit_lock, mtx_plain);
-#endif
 
    struct vn_renderer_sync *submission_fence;
    VkResult result = virtgpu_open(gpu, info);
@@ -3539,6 +3115,8 @@ virtgpu_init(struct virtgpu *gpu, void *info)
       virtgpu_bo_create_from_device_memory;
    gpu->base.bo_ops.destroy = virtgpu_bo_destroy;
    gpu->base.bo_ops.create_from_handle = virtgpu_bo_create_from_handle;
+   gpu->base.bo_ops.acquire = virtgpu_bo_acquire;
+   gpu->base.bo_ops.release = virtgpu_bo_release;
    gpu->base.bo_ops.query_info = virtgpu_bo_query_info;
    gpu->base.bo_ops.export_handle = virtgpu_bo_export_handle;
    gpu->base.bo_ops.map = virtgpu_bo_map;

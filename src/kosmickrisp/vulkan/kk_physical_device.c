@@ -205,7 +205,6 @@ kk_get_device_extensions(const struct kk_instance *instance,
 #ifdef KK_USE_WSI_PLATFORM
       .EXT_swapchain_maintenance1 = true,
 #endif
-      .EXT_transform_feedback = true,
       .EXT_vertex_attribute_robustness = true,
 
       .GOOGLE_decorate_string = true,
@@ -513,10 +512,6 @@ kk_get_device_features(
       .shaderSharedFloat32Atomics = true,
       .shaderSharedFloat32AtomicAdd =
          info->msl_version >= MTL_LANGUAGE_VERSION_4_1,
-
-      /* VK_EXT_transform_feedback */
-      .transformFeedback = true,
-      .geometryStreams = true,
 
       /* VK_EXT_vertex_attribute_robustness */
       .vertexAttributeRobustness = true,
@@ -892,9 +887,9 @@ kk_get_device_properties(
       .maxTransformFeedbackBufferSize = UINT32_MAX,
       .maxTransformFeedbackStreamDataSize = 2048,
       .maxTransformFeedbackBufferDataSize = 512,
-      .maxTransformFeedbackBufferDataStride = 512,
+      .maxTransformFeedbackBufferDataStride = 2048,
       .transformFeedbackQueries = true,
-      .transformFeedbackStreamsLinesTriangles = true,
+      .transformFeedbackStreamsLinesTriangles = false,
       .transformFeedbackRasterizationStreamSelect = true,
       .transformFeedbackDraw = true,
 
@@ -981,6 +976,10 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
 
    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
                        sizeof(instance->driver_build_sha));
+
+   _mesa_blake3_update(&blake3_ctx,
+                       &instance->drirc.misc.position_always_invariant,
+                       sizeof(instance->drirc.misc.position_always_invariant));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
@@ -1123,6 +1122,9 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(index);
    }
 
+   /* No longer needed workarounds (to be deleted in code eventually) */
+   settings->disabled_workarounds |= BITFIELD64_BIT(17);
+
    /* Workarounds resolved on macOS 27 */
    if (ns_is_os_version_at_least(27, 0, 0)) {
       /* 1-6 */
@@ -1131,8 +1133,8 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
       settings->disabled_workarounds |= BITFIELD64_BIT(8);
       settings->disabled_workarounds |= BITFIELD64_BIT(11);
       settings->disabled_workarounds |= BITFIELD64_BIT(12);
-      settings->disabled_workarounds |= BITFIELD64_BIT(17);
       settings->disabled_workarounds |= BITFIELD64_BIT(18);
+      settings->disabled_workarounds |= BITFIELD64_BIT(20);
    }
    /* M5 only workarounds */
    if (pdev->info.gpu_apple_family >= 10) {
