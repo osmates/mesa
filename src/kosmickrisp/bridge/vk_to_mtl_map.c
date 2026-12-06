@@ -392,6 +392,11 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
           * Tess Eval or Geometry can be compiled to a Metal vertex shader, and
           * we need at least one stage for execution dependency chain tracking. */
          result |= MTL_STAGE_VERTEX;
+      } else if (stage == VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT) {
+         /* The GS emulation's dispatches write transform feedback, its
+          * counters and its queries. Vertex keeps the execution dependency
+          * chain, as for the emulated stages above. */
+         result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX;
       } else if (stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) {
          result |= is_src ? 0u : MTL_STAGE_ALL;
       } else if (stage == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) {

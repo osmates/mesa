@@ -3081,6 +3081,15 @@ kk_CmdDrawIndirectByteCount2EXT(
                          pCounterInfo->addressRange.address, counterOffset,
                          vertexStride, instanceCount, firstInstance);
 
+   /* Make the draw command visible to the vertex stage, and to the compute
+    * work of a GS or tessellation, as kk_draw does for predicated draws. */
+   struct mtl_compute_encoder *enc = cs_get_compute(cmd);
+   mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+                            MTL_STAGE_VERTEX | MTL_STAGE_DISPATCH,
+                            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
+                                    MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+
    struct kk_draw_command data = {
       .prim = vk_topology_to_mesa(dyn->ia.primitive_topology),
       .upload_mask = build_per_draw_upload_mask(cmd),
