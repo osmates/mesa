@@ -435,6 +435,18 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
    util_dynarray_clear(&cmd->ts_resolves);
 }
 
+/* Sparse resources alias tiles of one heap, and Metal keeps a write dropped on
+ * an unmapped tile in its caches until a resource alias barrier, so a barrier
+ * inside an encoder needs alias visibility once the device binds sparse
+ * memory. */
+static enum mtl_visibility_options
+kk_encoder_barrier_visibility(struct kk_device *dev)
+{
+   return dev->vk.enabled_features.sparseBinding
+             ? MTL_VISIBILITY_OPTION_RESOURCE_ALIAS
+             : MTL_VISIBILITY_OPTION_DEVICE;
+}
+
 void
 kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
                enum mtl_stages before_stages)
@@ -494,7 +506,7 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
             mtl_barrier_after_encoder_stages(
                cmd->metal.compute, after_stages & used_stages,
                before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER,
-               MTL_VISIBILITY_OPTION_DEVICE);
+               kk_encoder_barrier_visibility(dev));
          }
       }
    } else {
