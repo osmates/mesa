@@ -261,6 +261,30 @@ kk_image_layout_calc_offsets(const struct kk_device *dev,
    assert(layout->level_offsets_B[layout->levels] <= layout->layer_stride_B);
 }
 
+/* A linear plane at the row pitch an application gives, which Metal takes in
+ * multiples of the format's linear alignment, as it takes the plane's offset.
+ */
+VkResult
+kk_image_layout_set_drm_plane(struct kk_image_layout *layout,
+                              const VkSubresourceLayout *plane)
+{
+   assert(layout->linear && layout->levels == 1 && layout->layers == 1);
+
+   const uint64_t row_B =
+      util_format_get_stride(layout->format.pipe, layout->width_px);
+   if (plane->size != 0 || plane->rowPitch < row_B ||
+       plane->rowPitch > UINT32_MAX || plane->rowPitch % layout->align_B ||
+       plane->offset % layout->align_B)
+      return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+
+   layout->linear_stride_B = plane->rowPitch;
+   layout->layer_stride_B = plane->rowPitch * layout->height_px;
+   layout->size_B = layout->layer_stride_B;
+   layout->level_offsets_B[0] = 0;
+   layout->level_offsets_B[1] = layout->layer_stride_B;
+   return VK_SUCCESS;
+}
+
 void
 kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
                      enum pipe_format format, const uint8_t width_scale,

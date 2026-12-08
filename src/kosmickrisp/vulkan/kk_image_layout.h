@@ -221,4 +221,7 @@ void kk_image_layout_init(const struct kk_device *dev,
                           const uint8_t width_scale, const uint8_t height_scale,
                           struct kk_image_layout *layout);
 
+VkResult kk_image_layout_set_drm_plane(struct kk_image_layout *layout,
+                                       const VkSubresourceLayout *plane);
+
 #endif /* KK_IMAGE_LAYOUT_H */

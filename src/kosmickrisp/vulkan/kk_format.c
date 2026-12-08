@@ -16,6 +16,9 @@
 
 #include "vk_enum_defines.h"
 #include "vk_format.h"
+#include "vk_util.h"
+
+#include "drm-uapi/drm_fourcc.h"
 
 #define MTL_FMT_ALL_NO_ATOMIC(width)                                           \
    .bit_widths = width, .filter = 1u, .write = 1u, .color = 1u, .blend = 1u,   \
@@ -431,6 +434,8 @@ kk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    optimal2 =
       kk_get_image_format_features(pdevice, format, VK_IMAGE_TILING_OPTIMAL, 0);
    buffer2 = kk_get_buffer_format_features(pdevice, format);
+   const VkFormatFeatureFlags2 modifier2 =
+      kk_get_drm_format_modifier_features(pdevice, format);
 
    pFormatProperties->formatProperties = (VkFormatProperties){
       .linearTilingFeatures = vk_format_features2_to_features(linear2),
@@ -445,6 +450,41 @@ kk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
          p->linearTilingFeatures = linear2;
          p->optimalTilingFeatures = optimal2;
          p->bufferFeatures = buffer2;
+         break;
+      }
+
+      case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT: {
+         VkDrmFormatModifierPropertiesListEXT *p = ext;
+         VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierPropertiesEXT, out,
+                                p->pDrmFormatModifierProperties,
+                                &p->drmFormatModifierCount);
+         if (modifier2 != 0) {
+            vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out,
+                                     m)
+            {
+               m->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+               m->drmFormatModifierPlaneCount = 1;
+               m->drmFormatModifierTilingFeatures =
+                  vk_format_features2_to_features(modifier2);
+            }
+         }
+         break;
+      }
+
+      case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT: {
+         VkDrmFormatModifierPropertiesList2EXT *p = ext;
+         VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierProperties2EXT, out,
+                                p->pDrmFormatModifierProperties,
+                                &p->drmFormatModifierCount);
+         if (modifier2 != 0) {
+            vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out,
+                                     m)
+            {
+               m->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+               m->drmFormatModifierPlaneCount = 1;
+               m->drmFormatModifierTilingFeatures = modifier2;
+            }
+         }
          break;
       }
 

@@ -17,6 +17,7 @@
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
 #include "vk_enum_defines.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "wsi_common_private.h"
@@ -211,6 +212,23 @@ kk_get_image_format_features(struct kk_physical_device *pdev,
       features |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
 
    return features;
+}
+
+/* DRM_FORMAT_MOD_LINEAR is the one modifier, for single-plane formats that
+ * linear tiling takes: its images are linear Metal textures with a row pitch
+ * the application may choose.
+ */
+VkFormatFeatureFlags2
+kk_get_drm_format_modifier_features(struct kk_physical_device *pdev,
+                                    VkFormat vk_format)
+{
+   if (vk_format_get_plane_count(vk_format) != 1 ||
+       vk_format_get_ycbcr_info(vk_format) != NULL)
+      return 0;
+
+   return kk_get_image_plane_format_features(pdev, vk_format,
+                                             VK_IMAGE_TILING_LINEAR,
+                                             DRM_FORMAT_MOD_LINEAR);
 }
 
 static VkFormatFeatureFlags2
@@ -413,6 +431,22 @@ kk_GetPhysicalDeviceImageFormatProperties2(
    memset(&pImageFormatProperties->imageFormatProperties, 0,
           sizeof(pImageFormatProperties->imageFormatProperties));
 
+   /* An image with the linear modifier is a linear image */
+   const bool drm_tiling =
+      pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   if (drm_tiling) {
+      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *modifier_info =
+         vk_find_struct_const(pImageFormatInfo->pNext,
+                              PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
+      if (modifier_info == NULL ||
+          modifier_info->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
+          kk_get_drm_format_modifier_features(pdev, pImageFormatInfo->format) ==
+             0)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   const VkImageTiling tiling =
+      drm_tiling ? VK_IMAGE_TILING_LINEAR : pImageFormatInfo->tiling;
+
    /* Metal does not support depth/stencil textures that are not 2D (we make 1D
     * textures 2D) */
    if (vk_format_is_depth_or_stencil(pImageFormatInfo->format) &&
@@ -437,21 +471,21 @@ kk_GetPhysicalDeviceImageFormatProperties2(
    VkFormatFeatureFlags2 features;
    if (ycbcr_info == NULL) {
       features = kk_get_image_plane_format_features(
-         pdev, pImageFormatInfo->format, pImageFormatInfo->tiling, 0u);
+         pdev, pImageFormatInfo->format, tiling, 0u);
    } else {
       features = ~0ull;
       assert(ycbcr_info->n_planes > 0);
       for (uint8_t plane = 0; plane < ycbcr_info->n_planes; plane++) {
          const VkFormat plane_format = ycbcr_info->planes[plane].format;
          features &= kk_get_image_plane_format_features(
-            pdev, plane_format, pImageFormatInfo->tiling, 0u);
+            pdev, plane_format, tiling, 0u);
       }
    }
 
    if (features == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
+   if (tiling == VK_IMAGE_TILING_LINEAR &&
        pImageFormatInfo->type == VK_IMAGE_TYPE_3D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
@@ -459,7 +493,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
     * array views of linear textures. A linear 2D image can still be a color
     * attachment: Metal renders to buffer-backed 2D textures.
     */
-   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
+   if (tiling == VK_IMAGE_TILING_LINEAR &&
        ((all_usage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) ||
         ((all_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
@@ -488,7 +522,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
     */
    if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
        (pImageFormatInfo->type == VK_IMAGE_TYPE_1D ||
-        pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR))
+        tiling == VK_IMAGE_TILING_LINEAR))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    /* From the Vulkan 1.3.279 spec:
@@ -532,10 +566,10 @@ kk_GetPhysicalDeviceImageFormatProperties2(
    default:
       UNREACHABLE("Invalid image type");
    }
-   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
+   if (tiling == VK_IMAGE_TILING_LINEAR)
       maxArraySize = 1;
 
-   if (ycbcr_info != NULL || pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
+   if (ycbcr_info != NULL || tiling == VK_IMAGE_TILING_LINEAR)
       maxMipLevels = 1;
 
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
@@ -595,7 +629,7 @@ kk_GetPhysicalDeviceImageFormatProperties2(
          break;
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT: {
-         if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
+         if (tiling != VK_IMAGE_TILING_LINEAR) {
             return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
                              "host memory import image must be linear");
          }
@@ -890,6 +924,41 @@ kk_image_plane_init_shadow(struct kk_device *dev, struct kk_image_plane *plane)
    return VK_SUCCESS;
 }
 
+/* The linear modifier is the one there is: an explicit layout names it, a list
+ * must have it */
+static VkResult
+kk_image_select_drm_format_modifier(
+   struct kk_device *dev, const VkImageCreateInfo *pCreateInfo,
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT **explicit_out)
+{
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   if (explicit_info != NULL) {
+      if (explicit_info->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
+          explicit_info->drmFormatModifierPlaneCount != 1)
+         return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
+                          "modifier 0x%" PRIx64 " with %u planes",
+                          explicit_info->drmFormatModifier,
+                          explicit_info->drmFormatModifierPlaneCount);
+      *explicit_out = explicit_info;
+      return VK_SUCCESS;
+   }
+
+   const VkImageDrmFormatModifierListCreateInfoEXT *list_info =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+   if (list_info != NULL) {
+      for (uint32_t i = 0; i < list_info->drmFormatModifierCount; i++) {
+         if (list_info->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_LINEAR)
+            return VK_SUCCESS;
+      }
+   }
+
+   return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                    "no DRM format modifier the driver has");
+}
+
 static VkResult
 kk_image_init(struct kk_device *dev, struct kk_image *image,
               const VkImageCreateInfo *pCreateInfo)
@@ -919,6 +988,16 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
    image->disjoint = image->plane_count > 1 &&
                      (pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT);
 
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info = NULL;
+   image->drm_format_mod = DRM_FORMAT_MOD_INVALID;
+   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      VkResult result = kk_image_select_drm_format_modifier(dev, pCreateInfo,
+                                                            &explicit_info);
+      if (result != VK_SUCCESS)
+         return result;
+      image->drm_format_mod = DRM_FORMAT_MOD_LINEAR;
+   }
+
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(pCreateInfo->format);
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -931,6 +1010,14 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
                            width_scale, height_scale,
                            &image->planes[plane].layout);
+   }
+
+   if (explicit_info != NULL) {
+      VkResult result = kk_image_layout_set_drm_plane(
+         &image->planes[0].layout, &explicit_info->pPlaneLayouts[0]);
+      if (result != VK_SUCCESS)
+         return vk_error(dev, result);
+      image->drm_plane_offset_B = explicit_info->pPlaneLayouts[0].offset;
    }
 
    if (kk_image_is_sparse(image)) {
@@ -960,7 +1047,7 @@ kk_image_plane_size_align_B(struct kk_device *dev, const struct kk_image *image,
                             const struct kk_image_plane *plane,
                             uint64_t *size_B_out, uint64_t *align_B_out)
 {
-   *size_B_out = plane->layout.size_B;
+   *size_B_out = plane->layout.size_B + image->drm_plane_offset_B;
    *align_B_out = plane->layout.align_B;
 }
 
@@ -1115,10 +1202,10 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *dedicated = ext;
+         /* A linear modifier's plane binds anywhere a linear image does */
          dedicated->prefersDedicatedAllocation =
             image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-         dedicated->requiresDedicatedAllocation =
-            image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+         dedicated->requiresDedicatedAllocation = false;
          break;
       }
       default:
@@ -1249,7 +1336,7 @@ kk_get_image_subresource_layout(struct kk_device *dev, struct kk_image *image,
    }
 
    pLayout->subresourceLayout = (VkSubresourceLayout){
-      .offset = offset_B,
+      .offset = offset_B + image->drm_plane_offset_B,
       .size = plane->layout.size_B,
       .rowPitch = plane->layout.linear_stride_B,
       .arrayPitch = plane->layout.layer_stride_B,
@@ -1272,6 +1359,19 @@ kk_GetImageSubresourceLayout2KHR(VkDevice device, VkImage _image,
    VK_FROM_HANDLE(kk_image, image, _image);
 
    kk_get_image_subresource_layout(dev, image, pSubresource, pLayout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_GetImageDrmFormatModifierPropertiesEXT(
+   VkDevice device, VkImage _image,
+   VkImageDrmFormatModifierPropertiesEXT *pProperties)
+{
+   VK_FROM_HANDLE(kk_image, image, _image);
+
+   assert(image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
+   pProperties->drmFormatModifier = image->drm_format_mod;
+
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1319,7 +1419,7 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
    assert(plane->layout.linear || mem->bo->mtl_handle);
 
    plane->mem = mem;
-   plane->mem_offset_B = *offset_B;
+   plane->mem_offset_B = *offset_B + image->drm_plane_offset_B;
    plane->mtl_handle = kk_image_plane_create_texture(plane, &plane->layout, 0u);
    if (plane->mtl_handle == NULL)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -1327,7 +1427,7 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
    if (image->vk.base.object_name)
       mtl_resource_set_label(plane->mtl_handle, image->vk.base.object_name);
 
-   plane->addr = mem->bo->gpu + *offset_B;
+   plane->addr = mem->bo->gpu + plane->mem_offset_B;
 
    /* Create auxiliary 2D array texture for 3D images so we can use 2D views of
     * it */
