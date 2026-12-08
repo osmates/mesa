@@ -27,6 +27,10 @@ kk_get_image_format_features(struct kk_physical_device *pdevice,
                              VkFormat format, VkImageTiling tiling,
                              uint64_t drm_format_mod);
 
+VkFormatFeatureFlags2
+kk_get_drm_format_modifier_features(struct kk_physical_device *pdevice,
+                                    VkFormat format);
+
 uint32_t kk_image_max_dimension(const struct kk_physical_device *pdev,
                                 VkImageType image_type);
 
@@ -94,6 +98,11 @@ struct kk_image {
 
    uint8_t plane_count;
    struct kk_image_plane planes[3];
+
+   /* DRM_FORMAT_MOD_LINEAR for VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, whose
+    * one plane starts drm_plane_offset_B into its binding */
+   uint64_t drm_format_mod;
+   uint64_t drm_plane_offset_B;
 };
 
 #define kk_foreach_slice(ndx, image, subresource_member)                       \
