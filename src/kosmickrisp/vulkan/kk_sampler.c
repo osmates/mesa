@@ -29,15 +29,47 @@ uses_border(const VkSamplerCreateInfo *info)
           info->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
 }
 
+/* The border colours the shader applies. With custom border colours enabled,
+ * that includes opaque black, to work around RGBA4 UNORM issues with it. This
+ * only affects float opaque black, there are no pure integer RGBA4 formats to
+ * worry about.
+ *
+ * A compare sampler only samples depth, which takes the border's red
+ * component, so Metal's borders give its 0 and 1 exactly.
+ */
 static bool
-is_border_color_custom(VkBorderColor color)
+is_border_color_emulated(const VkSamplerCreateInfo *info, VkClearColorValue bc)
 {
-   /* If border color features are enabled, we need to workaround RGBA4 UNORM
-    * issues with opaque black. This only affects float opaque black, there are
-    * no pure integer RGBA4 formats to worry about. */
-   return color == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ||
-          color == VK_BORDER_COLOR_INT_CUSTOM_EXT ||
-          color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+   if (!uses_border(info))
+      return false;
+
+   switch (info->borderColor) {
+   case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:
+      return !info->compareEnable;
+   case VK_BORDER_COLOR_FLOAT_CUSTOM_EXT:
+      return !info->compareEnable ||
+             (bc.float32[0] != 0.0f && bc.float32[0] != 1.0f);
+   case VK_BORDER_COLOR_INT_CUSTOM_EXT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Emulated borders sample with clamp-to-1 here and clamp-to-0 in the second
+ * plane */
+static enum mtl_sampler_border_color
+hw_border_color(const VkSamplerCreateInfo *info, VkClearColorValue bc,
+                bool emulated)
+{
+   if (!uses_border(info) || emulated)
+      return MTL_SAMPLER_BORDER_COLOR_OPAQUE_WHITE;
+
+   if (info->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT)
+      return bc.float32[0] == 0.0f ? MTL_SAMPLER_BORDER_COLOR_TRANSPARENT_BLACK
+                                   : MTL_SAMPLER_BORDER_COLOR_OPAQUE_WHITE;
+
+   return vk_border_color_to_mtl_sampler_border_color(info->borderColor);
 }
 
 static VkSamplerReductionMode
@@ -66,7 +98,7 @@ is_reduction_native(const struct kk_physical_device *pdev,
 static struct mtl_sampler_packed
 pack_sampler_info(const struct kk_physical_device *pdev,
                   const struct VkSamplerCreateInfo *sampler_info,
-                  bool custom_border)
+                  enum mtl_sampler_border_color border_color)
 {
    /* Vulkan disallows unnormalized coordinates to sample 3D images in
     * VUID-vkCmdDraw-None-08609 but does not restrict the value for W in
@@ -89,11 +121,6 @@ pack_sampler_info(const struct kk_physical_device *pdev,
          ? MTL_SAMPLER_MIP_FILTER_NOT_MIP_MAPPED
          : vk_sampler_mipmap_mode_to_mtl_sampler_mip_filter(
               sampler_info->mipmapMode);
-   enum mtl_sampler_border_color border_color =
-      uses_border(sampler_info) && !custom_border
-         ? vk_border_color_to_mtl_sampler_border_color(
-              sampler_info->borderColor)
-         : MTL_SAMPLER_BORDER_COLOR_OPAQUE_WHITE;
    uint32_t max_anisotropy =
       sampler_info->anisotropyEnable
          ? util_next_power_of_two(MAX2(sampler_info->maxAnisotropy, 1))
@@ -213,12 +240,24 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
    if (!sampler)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   bool custom_border = dev->vk.enabled_features.customBorderColors &&
-                        uses_border(pCreateInfo) &&
-                        is_border_color_custom(pCreateInfo->borderColor);
+   /* If there is a border colour component mapping, we need to swizzle with
+    * it. Otherwise, we can assume there's nothing to do.
+    */
+   VkClearColorValue bc = sampler->vk.border_color_value;
+   const VkSamplerBorderColorComponentMappingCreateInfoEXT *swiz_info =
+      vk_find_struct_const(
+         pCreateInfo->pNext,
+         SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
+   if (swiz_info) {
+      const bool is_int = vk_border_color_is_int(pCreateInfo->borderColor);
+      bc = vk_swizzle_color_value(bc, swiz_info->components, is_int);
+   }
 
-   const struct mtl_sampler_packed base =
-      pack_sampler_info(pdev, pCreateInfo, custom_border);
+   bool custom_border = dev->vk.enabled_features.customBorderColors &&
+                        is_border_color_emulated(pCreateInfo, bc);
+
+   const struct mtl_sampler_packed base = pack_sampler_info(
+      pdev, pCreateInfo, hw_border_color(pCreateInfo, bc, custom_border));
    struct mtl_sampler_packed packed = base;
    result = kk_sampler_heap_add(dev, packed, &sampler->planes[0].hw);
    if (result != VK_SUCCESS) {
@@ -269,22 +308,12 @@ kk_CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
 
       sampler->plane_count = 2;
 
-      /* We also need to record the border.
-       *
-       * If there is a border color component mapping, we need to swizzle with
-       * it. Otherwise, we can assume there's nothing to do.
+      /* We also need to record the border. A compare sampler only uses its
+       * red component, the depth, and the shader compares it itself, so the
+       * green one carries the compare op.
        */
-      VkClearColorValue bc = sampler->vk.border_color_value;
-
-      const VkSamplerBorderColorComponentMappingCreateInfoEXT *swiz_info =
-         vk_find_struct_const(
-            pCreateInfo->pNext,
-            SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
-
-      if (swiz_info) {
-         const bool is_int = vk_border_color_is_int(pCreateInfo->borderColor);
-         bc = vk_swizzle_color_value(bc, swiz_info->components, is_int);
-      }
+      if (pCreateInfo->compareEnable)
+         bc.uint32[1] = pCreateInfo->compareOp;
 
       sampler->custom_border = bc;
       sampler->has_border = true;
