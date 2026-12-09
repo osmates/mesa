@@ -25,6 +25,12 @@ def declare_options():
         B("kk_sync_render_passes", False,
           "Prevents overlapping render encoders to work around game bugs",
           c_name="sync_render_passes"),
+        B("kk_custom_border_color", False,
+          "Advertise VK_EXT_custom_border_color and VK_EXT_border_color_swizzle (emulated, slower)",
+          c_name="custom_border_color"),
+        B("kk_image_view_min_lod", False,
+          "Advertise VK_EXT_image_view_min_lod below Apple11 (emulated, slower)",
+          c_name="image_view_min_lod"),
     ]
     debug_options = []
     features_options = []
