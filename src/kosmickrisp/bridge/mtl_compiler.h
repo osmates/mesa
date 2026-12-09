@@ -51,6 +51,9 @@ void mtl_render_pipeline_descriptor_set_color_attachment_format(
    mtl_render_pipeline_descriptor *descriptor, uint8_t index,
    enum mtl_pixel_format format);
 
+void mtl_render_pipeline_descriptor_disable_color_attachment_writes(
+   mtl_render_pipeline_descriptor *descriptor, uint8_t index);
+
 void mtl_render_pipeline_descriptor_set_raster_sample_count(
    mtl_render_pipeline_descriptor *descriptor, uint32_t sample_count);
 

@@ -525,6 +525,27 @@ kk_lower_fs_blend(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_blend, &opts);
 }
 
+/* Writes to a location without an attachment are discarded. Without them,
+ * the render pipeline can take any format there, see
+ * kk_render_pipeline_for_pass() */
+static bool
+remove_unused_color_output(nir_builder *b, nir_intrinsic_instr *intr,
+                           void *data)
+{
+   const enum pipe_format *rts = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   unsigned location = nir_intrinsic_io_semantics(intr).location;
+   if (location < FRAG_RESULT_DATA0 ||
+       rts[location - FRAG_RESULT_DATA0] != PIPE_FORMAT_NONE)
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static bool
 lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
 {
@@ -574,6 +595,8 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
       }
    }
 
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, remove_unused_color_output,
+            nir_metadata_control_flow, rts);
    NIR_PASS(_, nir, msl_nir_fs_force_output_signedness, rts);
 
    if (state->rp->depth_attachment_format == VK_FORMAT_UNDEFINED ||
@@ -890,6 +913,12 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
 
 static const struct vk_shader_ops kk_shader_ops;
 
+struct kk_pass_variant {
+   enum mtl_pixel_format rt_formats[MAX_DRAW_BUFFERS];
+   bool adjacency;
+   mtl_render_pipeline_state *pipeline;
+};
+
 static void
 kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
                   const VkAllocationCallbacks *pAllocator)
@@ -915,6 +944,11 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
          mtl_release(pipe->gfx.pre_gs);
       if (pipe->gfx.render_adjacency)
          mtl_release(pipe->gfx.render_adjacency);
+
+      util_dynarray_foreach(&shader->pass_variants, struct kk_pass_variant,
+                            variant)
+         mtl_release(variant->pipeline);
+      util_dynarray_fini(&shader->pass_variants);
 
       /* Graphics pipeline. */
       mtl_release(pipe->gfx.render);
@@ -1631,10 +1665,12 @@ gather_graphics_pipeline_create_info(
       vk_primitive_topology_to_mtl_primitive_topology_class(topology);
 }
 
-static VkResult kk_compile_render_pipeline(struct kk_device *device,
-                                           struct kk_shader *vs,
-                                           const struct msl_compile_data *vs_data,
-                                           mtl_render_pipeline_state **out);
+static VkResult
+kk_compile_render_pipeline(struct kk_device *device, struct kk_shader *vs,
+                           const struct msl_compile_data *vs_data,
+                           const enum mtl_pixel_format *rt_formats,
+                           uint32_t unwritten_rts,
+                           mtl_render_pipeline_state **out);
 
 static VkResult
 kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
@@ -1687,13 +1723,15 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
       }
    }
 
-   result = kk_compile_render_pipeline(device, vs, &vs->msl_data[vs_stage],
-                                       &pipe->gfx.render);
+   vs->render_vs = &vs->msl_data[vs_stage];
+   result = kk_compile_render_pipeline(
+      device, vs, vs->render_vs, vs->info.vs.rt_formats, 0u, &pipe->gfx.render);
    if (result != VK_SUCCESS)
       return result;
 
    if (vs->gs_rast_adjacency.code) {
       result = kk_compile_render_pipeline(device, vs, &vs->gs_rast_adjacency,
+                                          vs->info.vs.rt_formats, 0u,
                                           &pipe->gfx.render_adjacency);
    }
 
@@ -1701,10 +1739,13 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
 }
 
 /* The Metal render pipeline of vs_data, a rasterization VS of the pipeline
- * vs describes, with its fragment shader */
+ * vs describes, with its fragment shader, for color attachments of
+ * rt_formats, writing none of unwritten_rts */
 static VkResult
 kk_compile_render_pipeline(struct kk_device *device, struct kk_shader *vs,
                            const struct msl_compile_data *vs_data,
+                           const enum mtl_pixel_format *rt_formats,
+                           uint32_t unwritten_rts,
                            mtl_render_pipeline_state **out)
 {
    struct kk_physical_device *pdev = kk_device_physical(device);
@@ -1749,9 +1790,12 @@ kk_compile_render_pipeline(struct kk_device *device, struct kk_shader *vs,
     * color_attachment_count entries.
     */
    for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
-      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+      if (rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
          mtl_render_pipeline_descriptor_set_color_attachment_format(
-            pipeline_descriptor, i, vs->info.vs.rt_formats[i]);
+            pipeline_descriptor, i, rt_formats[i]);
+      if (unwritten_rts & BITFIELD_BIT(i))
+         mtl_render_pipeline_descriptor_disable_color_attachment_writes(
+            pipeline_descriptor, i);
    }
 
    if (vs->info.vs.has_ds && !pipe->gfx.ds_handle) {
@@ -1782,6 +1826,61 @@ destroy_vertex:
    mtl_release(vertex_library);
 
    return result;
+}
+
+/* VK_EXT_dynamic_rendering_unused_attachments lets a pipeline run in a pass
+ * without some of its color attachments, or with attachments it has no format
+ * for. Metal wants the pipeline's pixel formats to be the pass's, and an
+ * attachment the pipeline has no format for loses its contents, so such a
+ * pass takes a variant with the pass's formats that writes none of the
+ * attachments the pipeline lacks. The FS writes no output without a format.
+ */
+mtl_render_pipeline_state *
+kk_render_pipeline_for_pass(struct kk_device *dev, struct kk_shader *vs,
+                            bool adjacency,
+                            const enum mtl_pixel_format *pass_formats)
+{
+   mtl_render_pipeline_state *base =
+      adjacency ? vs->pipeline.gfx.render_adjacency : vs->pipeline.gfx.render;
+   const enum mtl_pixel_format *pipe_formats = vs->info.vs.rt_formats;
+
+   struct kk_pass_variant key = {.adjacency = adjacency};
+   uint32_t unwritten_rts = 0u;
+   bool differs = false;
+   for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
+      if (pass_formats[i] == MTL_PIXEL_FORMAT_INVALID) {
+         key.rt_formats[i] = MTL_PIXEL_FORMAT_INVALID;
+      } else if (pipe_formats[i] == MTL_PIXEL_FORMAT_INVALID) {
+         key.rt_formats[i] = pass_formats[i];
+         unwritten_rts |= BITFIELD_BIT(i);
+      } else {
+         key.rt_formats[i] = pipe_formats[i];
+      }
+      differs |= key.rt_formats[i] != pipe_formats[i];
+   }
+   if (!differs)
+      return base;
+
+   simple_mtx_lock(&dev->pass_variants_lock);
+   util_dynarray_foreach(&vs->pass_variants, struct kk_pass_variant, variant) {
+      if (variant->adjacency == adjacency &&
+          memcmp(variant->rt_formats, key.rt_formats, sizeof(key.rt_formats)) ==
+             0) {
+         simple_mtx_unlock(&dev->pass_variants_lock);
+         return variant->pipeline;
+      }
+   }
+
+   const struct msl_compile_data *vs_data =
+      adjacency ? &vs->gs_rast_adjacency : vs->render_vs;
+   if (kk_compile_render_pipeline(dev, vs, vs_data, key.rt_formats,
+                                  unwritten_rts, &key.pipeline) != VK_SUCCESS) {
+      simple_mtx_unlock(&dev->pass_variants_lock);
+      return base;
+   }
+   util_dynarray_append(&vs->pass_variants, key);
+   simple_mtx_unlock(&dev->pass_variants_lock);
+   return key.pipeline;
 }
 
 static bool

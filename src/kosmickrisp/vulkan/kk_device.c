@@ -299,6 +299,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (dev->vk.enabled_extensions.EXT_sampler_filter_minmax)
       dev->vk.enabled_features.samplerFilterMinmax = true;
 
+   simple_mtx_init(&dev->pass_variants_lock, mtx_plain);
+
    /* Create a new Metal pipeline compiler for the device */
    dev->mtl_compiler_handle = kk_acquire_compiler(dev);
    if (dev->mtl_compiler_handle == NULL)
@@ -367,6 +369,7 @@ fail_vab_memory:
 fail_compiler:
    kk_release_compiler(dev);
 fail_init:
+   simple_mtx_destroy(&dev->pass_variants_lock);
    vk_device_finish(&dev->vk);
 fail_alloc:
    vk_free(&dev->vk.alloc, dev);
@@ -410,6 +413,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    kk_release_compiler(dev);
 
+   simple_mtx_destroy(&dev->pass_variants_lock);
    vk_device_finish(&dev->vk);
 
    vk_free(&dev->vk.alloc, dev);

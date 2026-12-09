@@ -15,6 +15,8 @@
 
 #include "poly/nir/poly_nir.h"
 
+#include "util/u_dynarray.h"
+
 #include "vk_pipeline_cache.h"
 
 #include "vk_shader.h"
@@ -166,6 +168,13 @@ struct kk_shader {
     * so draws with adjacency topologies need no unroll. NULL for an
     * application GS, a point passthrough or one fed by tessellation. */
    struct msl_compile_data gs_rast_adjacency;
+
+   /* The rasterization VS the render pipeline pairs with the FS */
+   const struct msl_compile_data *render_vs;
+
+   /* Render pipelines for passes whose color attachments the pipeline's
+    * formats do not match, under the device's pass_variants_lock */
+   struct util_dynarray pass_variants;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
@@ -232,5 +241,10 @@ VkResult kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
 
 void kk_cmd_bind_compute_shader(struct kk_cmd_buffer *cmd,
                                 struct kk_shader *shader);
+
+mtl_render_pipeline_state *
+kk_render_pipeline_for_pass(struct kk_device *dev, struct kk_shader *vs,
+                            bool adjacency,
+                            const enum mtl_pixel_format *pass_formats);
 
 #endif /* KK_SHADER_H */
