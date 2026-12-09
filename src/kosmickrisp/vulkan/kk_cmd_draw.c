@@ -1146,6 +1146,22 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
    }
 }
 
+/* The Metal formats of the pass's color attachments, by location */
+static void
+kk_pass_color_formats(const struct kk_rendering_state *render,
+                      enum mtl_pixel_format formats[MAX_DRAW_BUFFERS])
+{
+   for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i)
+      formats[i] = MTL_PIXEL_FORMAT_INVALID;
+
+   for (uint32_t i = 0u; i < ARRAY_SIZE(render->color_att); ++i) {
+      uint8_t location = render->color_map[i];
+      if (render->color_att[i].iview && location != MESA_VK_ATTACHMENT_UNUSED)
+         formats[location] =
+            vk_format_to_mtl_pixel_format(render->color_att[i].vk_format);
+   }
+}
+
 static void
 kk_flush_pipeline(struct kk_cmd_buffer *cmd)
 {
@@ -1174,9 +1190,11 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
    if (IS_SHADER_DIRTY(VERTEX) || (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) &&
                                    vs->pipeline.gfx.render_adjacency)) {
-      mtl_render_set_pipeline_state(enc, kk_gs_adjacency(cmd)
-                                            ? vs->pipeline.gfx.render_adjacency
-                                            : vs->pipeline.gfx.render);
+      enum mtl_pixel_format pass_formats[MAX_DRAW_BUFFERS];
+      kk_pass_color_formats(&gfx->render, pass_formats);
+      mtl_render_set_pipeline_state(
+         enc, kk_render_pipeline_for_pass(device, vs, kk_gs_adjacency(cmd),
+                                          pass_formats));
       if (gfx->depth_stencil_state)
          mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
    }
