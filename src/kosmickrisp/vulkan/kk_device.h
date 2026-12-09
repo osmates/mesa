@@ -104,6 +104,9 @@ struct kk_device {
 
    struct vk_meta_device meta;
 
+   /* Guards each kk_shader's pass_variants */
+   simple_mtx_t pass_variants_lock;
+
    /* Geomtry heap */
    struct kk_bo *heap;
    util_once_flag heap_init_once;
