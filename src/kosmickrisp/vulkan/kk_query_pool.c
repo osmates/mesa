@@ -72,6 +72,12 @@ kk_pool_is_ts(struct kk_query_pool *pool)
    return pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
 }
 
+static inline uint32_t
+kk_pool_oq_index(const struct kk_query_pool *pool, uint32_t query)
+{
+   return kk_pool_index_ptr(pool)[query] % KK_MAX_OCCLUSION_QUERIES;
+}
+
 static uint64_t
 kk_query_report_addr(struct kk_device *dev, struct kk_query_pool *pool,
                      uint32_t query)
@@ -80,7 +86,7 @@ kk_query_report_addr(struct kk_device *dev, struct kk_query_pool *pool,
       kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
 
    uint32_t index =
-      kk_pool_is_oq(pool) ? kk_pool_index_ptr(pool)[query] : query;
+      kk_pool_is_oq(pool) ? kk_pool_oq_index(pool, query) : query;
    return bo->gpu + pool->query_start + (index * pool->query_stride);
 }
 
@@ -99,7 +105,7 @@ kk_query_report_map(struct kk_device *dev, struct kk_query_pool *pool,
       kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
 
    uint32_t index =
-      kk_pool_is_oq(pool) ? kk_pool_index_ptr(pool)[query] : query;
+      kk_pool_is_oq(pool) ? kk_pool_oq_index(pool, query) : query;
 
    return (struct kk_query_report *)(bo->cpu + pool->query_start +
                                      index * pool->query_stride);
@@ -235,9 +241,9 @@ kk_DestroyQueryPool(VkDevice device, VkQueryPool queryPool,
       return;
 
    if (kk_pool_is_oq(pool)) {
-      uint16_t *remap_index = kk_pool_index_ptr(pool);
       for (unsigned i = 0; i < pool->oq.queries; ++i) {
-         kk_query_table_remove(dev, &dev->occlusion_queries, remap_index[i]);
+         kk_query_table_remove(dev, &dev->occlusion_queries,
+                               kk_pool_oq_index(pool, i));
       }
    } else if (kk_pool_is_ts(pool)) {
       if (pool->ts.heap)
@@ -513,8 +519,7 @@ kk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                                       ? MTL_VISIBILITY_RESULT_MODE_COUNTING
                                       : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
    cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
-   uint16_t *remap_index = kk_pool_index_ptr(pool);
-   cmd->state.gfx.occlusion.index = remap_index[query];
+   cmd->state.gfx.occlusion.index = kk_pool_oq_index(pool, query);
 }
 
 VKAPI_ATTR void VKAPI_CALL

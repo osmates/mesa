@@ -217,10 +217,14 @@ kk_query_table_remove(struct kk_device *dev, struct kk_query_table *table,
 {
    simple_mtx_lock(&table->mutex);
 
+   if (unlikely(index >= table->max_alloc ||
+                !BITSET_TEST(table->in_use, index))) {
+      simple_mtx_unlock(&table->mutex);
+      return;
+   }
+
    uint64_t *map = (uint64_t *)table->bo->cpu + index;
    *map = 0u;
-
-   assert(BITSET_TEST(table->in_use, index));
 
    /* There may be duplicate entries in the free table.  For most operations,
     * this is fine as we always consult kk_query_table::in_use when
