@@ -186,12 +186,27 @@ get_clear_pipeline(struct vk_device *device,
    return result;
 }
 
+#define MAX_CLEAR_RECTS_PER_DRAW 1024
+
 static int
 vk_meta_rect_cmp_layer(const void *_a, const void *_b)
 {
    const struct vk_meta_rect *a = _a, *b = _b;
    assert(a->layer <= INT_MAX && b->layer <= INT_MAX);
    return a->layer - b->layer;
+}
+
+static void
+draw_clear_rects(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
+                 uint32_t rect_count, struct vk_meta_rect *rects)
+{
+   /* If we have more than one clear rect, sort by layer in the hopes
+    * the hardware more or less does all the clears for one layer before
+    * moving on to the next, thus reducing cache thrashing.
+    */
+   qsort(rects, rect_count, sizeof(*rects), vk_meta_rect_cmp_layer);
+
+   meta->cmd_draw_rects(cmd, meta, rect_count, rects);
 }
 
 void
@@ -281,10 +296,12 @@ vk_meta_clear_attachments(struct vk_command_buffer *cmd,
 
          meta->cmd_draw_volume(cmd, meta, &rect, clear_rects[0].layerCount);
       } else {
-         uint32_t max_rect_count = 0;
+         uint64_t total_rect_count = 0;
          for (uint32_t r = 0; r < clear_rect_count; r++)
-            max_rect_count += clear_rects[r].layerCount;
+            total_rect_count += clear_rects[r].layerCount;
 
+         const uint32_t max_rect_count =
+            MIN2(total_rect_count, MAX_CLEAR_RECTS_PER_DRAW);
          STACK_ARRAY(struct vk_meta_rect, rects, max_rect_count);
 
          uint32_t rect_count = 0;
@@ -299,33 +316,36 @@ vk_meta_clear_attachments(struct vk_command_buffer *cmd,
                .z = depth_value,
             };
             for (uint32_t a = 0; a < clear_rects[r].layerCount; a++) {
+               if (rect_count == max_rect_count) {
+                  draw_clear_rects(cmd, meta, rect_count, rects);
+                  rect_count = 0;
+               }
                rect.layer = clear_rects[r].baseArrayLayer + a;
                rects[rect_count++] = rect;
             }
          }
-         assert(rect_count <= max_rect_count);
 
-         /* If we have more than one clear rect, sort by layer in the hopes
-          * the hardware more or less does all the clears for one layer before
-          * moving on to the next, thus reducing cache thrashing.
-          */
-         qsort(rects, rect_count, sizeof(*rects), vk_meta_rect_cmp_layer);
-
-         meta->cmd_draw_rects(cmd, meta, rect_count, rects);
+         draw_clear_rects(cmd, meta, rect_count, rects);
 
          STACK_ARRAY_FINISH(rects);
       }
    } else {
-      const uint32_t rect_count = clear_rect_count *
-                                  util_bitcount(render->view_mask);
-      STACK_ARRAY(struct vk_meta_rect, rects, rect_count);
+      const uint64_t total_rect_count =
+         (uint64_t)clear_rect_count * util_bitcount(render->view_mask);
+      const uint32_t max_rect_count =
+         MIN2(total_rect_count, MAX_CLEAR_RECTS_PER_DRAW);
+      STACK_ARRAY(struct vk_meta_rect, rects, max_rect_count);
 
-      uint32_t rect_idx = 0;
+      uint32_t rect_count = 0;
       u_foreach_bit(v, render->view_mask) {
          for (uint32_t r = 0; r < clear_rect_count; r++) {
             assert(clear_rects[r].baseArrayLayer == 0);
             assert(clear_rects[r].layerCount == 1);
-            rects[rect_idx++] = (struct vk_meta_rect) {
+            if (rect_count == max_rect_count) {
+               meta->cmd_draw_rects(cmd, meta, rect_count, rects);
+               rect_count = 0;
+            }
+            rects[rect_count++] = (struct vk_meta_rect) {
                .x0 = clear_rects[r].rect.offset.x,
                .x1 = clear_rects[r].rect.offset.x +
                      clear_rects[r].rect.extent.width,
@@ -337,7 +357,6 @@ vk_meta_clear_attachments(struct vk_command_buffer *cmd,
             };
          }
       }
-      assert(rect_idx == rect_count);
 
       meta->cmd_draw_rects(cmd, meta, rect_count, rects);
 
