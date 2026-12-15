@@ -28,6 +28,28 @@ binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
    }
 }
 
+/* Descriptors in an array are as large as the one with the most planes. */
+static uint8_t
+binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
+{
+   uint8_t plane_count = 1;
+
+   if (!binding_has_immutable_samplers(binding))
+      return plane_count;
+
+   for (uint32_t i = 0; i < binding->descriptorCount; i++) {
+      VK_FROM_HANDLE(kk_sampler, sampler, binding->pImmutableSamplers[i]);
+      if (!sampler->vk.ycbcr_conversion)
+         continue;
+
+      const uint8_t format_plane_count =
+         vk_format_get_plane_count(sampler->vk.ycbcr_conversion->state.format);
+      plane_count = MAX3(plane_count, format_plane_count, sampler->plane_count);
+   }
+
+   return plane_count;
+}
+
 void
 kk_descriptor_stride_align_for_type(
    VkDescriptorType type, const VkMutableDescriptorTypeListEXT *type_list,
@@ -231,25 +253,16 @@ kk_CreateDescriptorSetLayout(VkDevice device,
       kk_descriptor_stride_align_for_type(binding->descriptorType, type_list,
                                           &stride, &alignment);
 
-      uint8_t max_plane_count = 1;
-
       if (binding_has_immutable_samplers(binding)) {
          layout->binding[b].immutable_samplers = samplers;
          samplers += binding->descriptorCount;
          for (uint32_t i = 0; i < binding->descriptorCount; i++) {
             VK_FROM_HANDLE(kk_sampler, sampler, binding->pImmutableSamplers[i]);
             layout->binding[b].immutable_samplers[i] = sampler;
-            const uint8_t sampler_plane_count =
-               sampler->vk.ycbcr_conversion
-                  ? vk_format_get_plane_count(
-                       sampler->vk.ycbcr_conversion->state.format)
-                  : 1;
-            if (max_plane_count < sampler_plane_count)
-               max_plane_count = sampler_plane_count;
          }
       }
 
-      stride *= max_plane_count;
+      stride *= binding_plane_count(binding);
 
       if (stride > 0) {
          assert(stride <= UINT8_MAX);
@@ -418,6 +431,7 @@ kk_GetDescriptorSetLayoutSupport(
       uint32_t stride, alignment;
       kk_descriptor_stride_align_for_type(binding->descriptorType, type_list,
                                           &stride, &alignment);
+      stride *= binding_plane_count(binding);
 
       if (stride > 0) {
          assert(stride <= UINT8_MAX);
