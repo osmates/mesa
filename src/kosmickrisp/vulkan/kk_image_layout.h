@@ -79,7 +79,7 @@ struct kk_image_layout {
    /**
     * Offsets of mip levels within a layer.
     */
-   uint64_t level_offsets_B[KK_MAX_MIP_LEVELS];
+   uint64_t level_offsets_B[KK_MAX_MIP_LEVELS + 1];
 
    /**
     * If tiling is TWIDDLED, the stride in elements used for each mip level
