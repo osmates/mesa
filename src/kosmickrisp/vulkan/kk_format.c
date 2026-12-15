@@ -417,8 +417,9 @@ vk_format_to_mtl_pixel_format(VkFormat vkformat)
 {
    enum pipe_format format = vk_format_to_pipe_format(vkformat);
    const struct kk_va_format *supported_format = kk_get_va_format(format);
-   assert(supported_format);
-   return supported_format->mtl_pixel_format;
+
+   return supported_format ? supported_format->mtl_pixel_format
+                           : MTL_PIXEL_FORMAT_INVALID;
 }
 
 VKAPI_ATTR void VKAPI_CALL
