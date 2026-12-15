@@ -1553,8 +1553,8 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
 
       /* Pre-GS reads the first primitive's counts even when the draw has
        * none, so allocate at least those. */
-      uint32_t count_size_B =
-         MAX2(params.input_primitives, 1) * params.count_buffer_stride;
+      uint64_t count_size_B = (uint64_t)MAX2(params.input_primitives, 1) *
+                              params.count_buffer_stride;
       if (gs->prefix_sum)
          params.count_buffer = kk_pool_alloc(cmd, count_size_B, 4).gpu;
 
