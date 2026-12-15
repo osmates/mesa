@@ -27,30 +27,43 @@ align_u32(uint32_t v, uint32_t a)
    return (v + a - 1) & ~(a - 1);
 }
 
+/* size_out is what the set holds from there on, 0 where it has no such
+ * element. Writes go through copy_desc, which takes no more than that.
+ */
 static inline void *
 desc_ubo_data(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
               uint32_t *size_out)
 {
+   *size_out = 0;
+   if (binding >= set->layout->binding_count)
+      return NULL;
+
    const struct kk_descriptor_set_binding_layout *binding_layout =
       &set->layout->binding[binding];
 
-   uint32_t offset = binding_layout->offset + elem * binding_layout->stride;
-   assert(offset < set->size);
+   uint64_t offset =
+      binding_layout->offset + (uint64_t)elem * binding_layout->stride;
+   if (offset >= set->size)
+      return NULL;
 
-   if (size_out != NULL)
-      *size_out = set->size - offset;
-
+   *size_out = set->size - offset;
    return (char *)set->mapped_ptr + offset;
+}
+
+static inline void
+copy_desc(void *dst, size_t dst_size, const void *desc_data, size_t desc_size)
+{
+   if (likely(desc_size <= dst_size))
+      memcpy(dst, desc_data, desc_size);
 }
 
 static void
 write_desc(struct kk_descriptor_set *set, uint32_t binding, uint32_t elem,
            const void *desc_data, size_t desc_size)
 {
-   ASSERTED uint32_t dst_size;
+   uint32_t dst_size;
    void *dst = desc_ubo_data(set, binding, elem, &dst_size);
-   assert(desc_size <= dst_size);
-   memcpy(dst, desc_data, desc_size);
+   copy_desc(dst, dst_size, desc_data, desc_size);
 }
 
 static void
@@ -135,8 +148,7 @@ get_sampled_image_view_desc(VkDescriptorType descriptor_type,
       }
    }
 
-   assert(sizeof(desc[0]) * plane_count <= dst_size);
-   memcpy(dst, desc, sizeof(desc[0]) * plane_count);
+   copy_desc(dst, dst_size, desc, sizeof(desc[0]) * plane_count);
 }
 
 static void
@@ -184,8 +196,7 @@ get_storage_image_view_desc(
          view->planes[plane].residency_storage_gpu_resource_id;
    }
 
-   assert(sizeof(desc) <= dst_size);
-   memcpy(dst, &desc, sizeof(desc));
+   copy_desc(dst, dst_size, &desc, sizeof(desc));
 }
 
 static void
@@ -358,15 +369,15 @@ kk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
 
       if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
          for (uint32_t j = 0; j < copy->descriptorCount; j++) {
-            ASSERTED uint32_t dst_max_size, src_max_size;
+            uint32_t dst_max_size, src_max_size;
             void *dst_map = desc_ubo_data(
                dst, copy->dstBinding, copy->dstArrayElement + j, &dst_max_size);
             const void *src_map = desc_ubo_data(
                src, copy->srcBinding, copy->srcArrayElement + j, &src_max_size);
             const uint32_t copy_size =
                MIN2(dst_binding_layout->stride, src_binding_layout->stride);
-            assert(copy_size <= dst_max_size && copy_size <= src_max_size);
-            memcpy(dst_map, src_map, copy_size);
+            if (likely(copy_size <= src_max_size))
+               copy_desc(dst_map, dst_max_size, src_map, copy_size);
          }
       }
 
