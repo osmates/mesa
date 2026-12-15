@@ -322,7 +322,7 @@ kk_nir_swizzle_fragment_output(nir_builder *b, nir_intrinsic_instr *intrin,
    const struct kk_va_format *supported_format = kk_get_va_format(format);
 
    /* Check if we have to apply any swizzle */
-   if (!supported_format->is_native) {
+   if (supported_format && !supported_format->is_native) {
       unsigned channel_unswizzle[] = {
          supported_format->unswizzle.red, supported_format->unswizzle.green,
          supported_format->unswizzle.blue, supported_format->unswizzle.alpha};
