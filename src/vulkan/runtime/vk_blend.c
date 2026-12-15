@@ -45,7 +45,7 @@ vk_logic_op_to_pipe(VkLogicOp in)
    case VK_LOGIC_OP_SET:
       return PIPE_LOGICOP_SET;
    default:
-      UNREACHABLE("Invalid logicop");
+      return PIPE_LOGICOP_COPY;
    }
 }
 
@@ -64,7 +64,7 @@ vk_blend_op_to_pipe(VkBlendOp in)
    case VK_BLEND_OP_MAX:
       return PIPE_BLEND_MAX;
    default:
-      UNREACHABLE("Invalid blend op");
+      return PIPE_BLEND_ADD;
    }
 }
 
@@ -111,7 +111,7 @@ vk_blend_factor_to_pipe(VkBlendFactor vk_factor)
    case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE:
       return PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE;
    default:
-      UNREACHABLE("Invalid blend factor");
+      return PIPE_BLENDFACTOR_ZERO;
    }
 }
 
@@ -212,7 +212,7 @@ vk_advanced_blend_op_to_pipe(VkBlendOp in)
    case VK_BLEND_OP_BLUE_EXT:
       return PIPE_ADVANCED_BLEND_BLUE;
    default:
-      UNREACHABLE("Invalid advanced blend op");
+      return PIPE_ADVANCED_BLEND_SRC;
    }
 }
 
@@ -227,6 +227,6 @@ vk_blend_overlap_to_pipe(VkBlendOverlapEXT in)
    case VK_BLEND_OVERLAP_CONJOINT_EXT:
       return PIPE_BLEND_OVERLAP_CONJOINT;
    default:
-      UNREACHABLE("Invalid blend overlap");
+      return PIPE_BLEND_OVERLAP_UNCORRELATED;
    }
 }
