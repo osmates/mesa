@@ -1662,6 +1662,7 @@ kk_CopyImageToImage(VkDevice device,
                     const VkCopyImageToImageInfo *pCopyImageToImageInfo)
 {
    VK_FROM_HANDLE(kk_image, src, pCopyImageToImageInfo->srcImage);
+   VK_FROM_HANDLE(kk_image, dst, pCopyImageToImageInfo->dstImage);
 
    /* Determine the buffer size required to satisfy all copies */
    uint64_t buffer_size = 0;
@@ -1670,9 +1671,11 @@ kk_CopyImageToImage(VkDevice device,
 
       uint8_t src_index =
          kk_image_aspects_to_plane(src, region->srcSubresource.aspectMask);
-      struct kk_image_plane *src_plane = &src->planes[src_index];
+      uint8_t dst_index =
+         kk_image_aspects_to_plane(dst, region->dstSubresource.aspectMask);
 
-      buffer_size = MAX2(buffer_size, src_plane->layout.size_B);
+      buffer_size = MAX3(buffer_size, src->planes[src_index].layout.size_B,
+                         dst->planes[dst_index].layout.size_B);
    }
 
    /* Metal does not provide a direct image-to-image host copy, so we implement
