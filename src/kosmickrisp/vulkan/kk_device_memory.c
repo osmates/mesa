@@ -113,6 +113,13 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    bool import_host = host_info && host_info->handleType;
 
    if (import_metal || import_host) {
+      if (import_host) {
+         result = kk_check_working_set(dev, &dev->vk.base,
+                                       pAllocateInfo->allocationSize);
+         if (result != VK_SUCCESS)
+            goto fail_alloc;
+      }
+
       mem->bo = CALLOC_STRUCT(kk_bo);
       if (!mem->bo) {
          result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
@@ -135,6 +142,12 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
           * only be usable for buffers */
          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
+         /* It may be longer than a buffer can be */
+         if (!mem->bo->map) {
+            FREE(mem->bo);
+            result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            goto fail_alloc;
+         }
          mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
          kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
       }

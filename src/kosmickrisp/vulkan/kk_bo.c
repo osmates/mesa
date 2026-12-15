@@ -19,12 +19,35 @@
 #endif /* DETECT_OS_APPLE */
 
 VkResult
+kk_check_working_set(struct kk_device *dev, struct vk_object_base *log_obj,
+                     uint64_t size_B)
+{
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+
+   /* KK_WORKAROUND_20 */
+   if (pdev->settings.disabled_workarounds & BITFIELD64_BIT(20))
+      return VK_SUCCESS;
+
+   uint64_t budget =
+      mtl_device_recommended_max_working_set_size(dev->mtl_handle);
+   uint64_t used = mtl_device_current_allocated_size(dev->mtl_handle);
+   /* Only allow 95% */
+   uint64_t limit = (budget / 100) * 95;
+   /* Textures and pools can put it past the limit */
+   if (used >= limit || size_B > limit - used)
+      return vk_errorf(
+         log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+         "Allocation could potentially trigger a known kernel panic");
+
+   return VK_SUCCESS;
+}
+
+VkResult
 kk_alloc_bo_flags(struct kk_device *dev, struct vk_object_base *log_obj,
                   uint64_t size_B, uint64_t align_B, enum kk_bo_flags flags,
                   struct kk_bo **bo_out)
 {
    VkResult result = VK_SUCCESS;
-   struct kk_physical_device *pdev = kk_device_physical(dev);
 
    // TODO_KOSMICKRISP: Probably requires handling the buffer maximum 256MB
    uint64_t minimum_alignment = 0u;
@@ -33,6 +56,8 @@ kk_alloc_bo_flags(struct kk_device *dev, struct vk_object_base *log_obj,
    minimum_alignment = MAX2(minimum_alignment, align_B);
 
 #if DETECT_ARCH_X86_64
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+
    /* KK_WORKAROUND_8 */
    if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(8))) {
       minimum_alignment = MAX2(minimum_alignment, 16384);
@@ -41,18 +66,9 @@ kk_alloc_bo_flags(struct kk_device *dev, struct vk_object_base *log_obj,
 
    size_B = align64(size_B, minimum_alignment);
 
-   /* KK_WORKAROUND_20 */
-   if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(20))) {
-      uint64_t budget =
-         mtl_device_recommended_max_working_set_size(dev->mtl_handle);
-      uint64_t used = mtl_device_current_allocated_size(dev->mtl_handle);
-      /* Only allow 95% */
-      uint64_t limit = (budget / 100) * 95;
-      if (size_B > limit - used)
-         return vk_errorf(
-            log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-            "Allocation could potentially trigger a known kernel panic");
-   }
+   result = kk_check_working_set(dev, log_obj, size_B);
+   if (result != VK_SUCCESS)
+      return result;
 
    /* A heap that backs sparse tiles rounds up to whole tiles, so only memory
     * large enough for a tile gets it. */

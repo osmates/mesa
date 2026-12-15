@@ -47,6 +47,9 @@ struct kk_ptr {
    uint32_t offset;
 };
 
+VkResult kk_check_working_set(struct kk_device *dev,
+                              struct vk_object_base *log_obj, uint64_t size_B);
+
 VkResult kk_alloc_bo_flags(struct kk_device *dev,
                            struct vk_object_base *log_obj, uint64_t size_B,
                            uint64_t align_B, enum kk_bo_flags flags,
