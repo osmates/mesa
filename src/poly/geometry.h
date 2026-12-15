@@ -387,8 +387,8 @@ poly_tcs_in_offs_el(uint vtx, gl_varying_slot location,
    return base + offs;
 }
 
-static inline uint
-poly_tcs_in_size(uint32_t vertices_in_patch, uint64_t crosslane_vs_out_mask)
+static inline uint64_t
+poly_tcs_in_size(uint64_t vertices_in_patch, uint64_t crosslane_vs_out_mask)
 {
    return vertices_in_patch * util_bitcount64(crosslane_vs_out_mask) * 16;
 }
