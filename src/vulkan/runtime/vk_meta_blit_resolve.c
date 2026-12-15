@@ -525,6 +525,14 @@ get_blit_sampler(struct vk_device *device,
                                  &key, sizeof(key), sampler_out);
 }
 
+/* The view of a plane is resolved as color. */
+static VkImageAspectFlags
+blit_aspects(const struct vk_image *image, VkImageAspectFlags aspects)
+{
+   return aspects & (vk_format_get_plane_count(image->format) > 1 ?
+                     VK_IMAGE_ASPECT_COLOR_BIT : image->aspects);
+}
+
 static void
 do_blit(struct vk_command_buffer *cmd,
         struct vk_meta_device *meta,
@@ -552,6 +560,9 @@ do_blit(struct vk_command_buffer *cmd,
       vk_command_buffer_set_error(cmd, result);
       return;
    }
+
+   src_subres.aspectMask = blit_aspects(src_image, src_subres.aspectMask);
+   dst_subres.aspectMask = blit_aspects(dst_image, dst_subres.aspectMask);
 
    uint32_t desc_count = 0;
    VkDescriptorImageInfo image_infos[3];
