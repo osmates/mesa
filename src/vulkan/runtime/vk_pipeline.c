@@ -2084,6 +2084,12 @@ vk_create_graphics_pipeline(struct vk_device *device,
       vk_find_struct_const(pCreateInfo->pNext,
                            PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
 
+   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      if (!vk_device_supports_stage(
+             device, vk_to_mesa_shader_stage(pCreateInfo->pStages[i].stage)))
+         return vk_errorf(device, VK_ERROR_UNKNOWN, "Unsupported shader stage");
+   }
+
    struct vk_graphics_pipeline *pipeline =
       vk_pipeline_zalloc(device, &vk_graphics_pipeline_ops,
                          VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -2167,6 +2173,10 @@ vk_create_graphics_pipeline(struct vk_device *device,
          const int64_t stage_start = os_time_get_nano();
 
          assert(util_bitcount(stage_info->stage) == 1);
+
+         /* The pipeline state leaves out stages that aren't part of it */
+         if (!(compile_info.state->shader_stages & stage_info->stage))
+            continue;
 
          mesa_shader_stage stage = vk_to_mesa_shader_stage(stage_info->stage);
 
