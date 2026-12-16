@@ -500,6 +500,9 @@ get_blit_sampler(struct vk_device *device,
       VkFilter filter;
    } key;
 
+   if (filter != VK_FILTER_LINEAR && filter != VK_FILTER_CUBIC_EXT)
+      filter = VK_FILTER_NEAREST;
+
    memset(&key, 0, sizeof(key));
    key.key_type = VK_META_OBJECT_KEY_BLIT;
    key.filter = filter;
@@ -868,6 +871,22 @@ vk_meta_blit_image2(struct vk_command_buffer *cmd,
                       blit->regionCount, blit->pRegions, blit->filter);
 }
 
+/* The resolve modes are part of the pipeline key, so only the ones a shader
+ * exists for may reach it.
+ */
+static VkResolveModeFlagBits
+shader_resolve_mode(VkResolveModeFlagBits mode)
+{
+   switch (mode) {
+   case VK_RESOLVE_MODE_AVERAGE_BIT:
+   case VK_RESOLVE_MODE_MIN_BIT:
+   case VK_RESOLVE_MODE_MAX_BIT:
+      return mode;
+   default:
+      return VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+   }
+}
+
 void
 vk_meta_resolve_image(struct vk_command_buffer *cmd,
                       struct vk_meta_device *meta,
@@ -887,8 +906,8 @@ vk_meta_resolve_image(struct vk_command_buffer *cmd,
    key.key_type = VK_META_OBJECT_KEY_BLIT;
    key.dim = vk_image_sampler_dim(src_image);
    key.src_samples = src_image->samples;
-   key.resolve_mode = resolve_mode;
-   key.stencil_resolve_mode = stencil_resolve_mode;
+   key.resolve_mode = shader_resolve_mode(resolve_mode);
+   key.stencil_resolve_mode = shader_resolve_mode(stencil_resolve_mode);
    key.dst_format = dst_format;
 
    for (uint32_t r = 0; r < region_count; r++) {
