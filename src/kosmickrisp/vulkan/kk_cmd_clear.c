@@ -41,7 +41,6 @@ clear_image(struct kk_cmd_buffer *cmd, struct kk_image *image,
             const VkImageSubresourceRange *ranges)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
-   ASSERTED VkResult result;
 
    for (uint32_t r = 0; r < range_count; r++) {
       const uint32_t level_count =
@@ -88,9 +87,12 @@ clear_image(struct kk_cmd_buffer *cmd, struct kk_image *image,
 
          /* We use vk_meta_create_image_view here for lifetime managemnt */
          VkImageView view;
-         result =
+         VkResult result =
             vk_meta_create_image_view(&cmd->vk, &dev->meta, &view_info, &view);
-         assert(result == VK_SUCCESS);
+         if (unlikely(result != VK_SUCCESS)) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return;
+         }
 
          VkRenderingInfo render = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
