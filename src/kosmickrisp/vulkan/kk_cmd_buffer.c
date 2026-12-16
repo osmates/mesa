@@ -282,6 +282,25 @@ kk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    return vk_command_buffer_end(&cmd->vk);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+kk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+                      uint32_t commandBufferCount,
+                      const VkCommandBuffer *pCommandBuffers)
+{
+   VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+
+   /* Secondaries replay recursively, and one that executes itself never ends */
+   if (cmd->nesting_level > KK_MAX_CMD_BUFFER_NESTING) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_VALIDATION_FAILED);
+      return;
+   }
+
+   cmd->nesting_level++;
+   vk_common_CmdExecuteCommands(commandBuffer, commandBufferCount,
+                                pCommandBuffers);
+   cmd->nesting_level--;
+}
+
 static void
 kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
 {

@@ -305,6 +305,8 @@ struct kk_cmd_buffer {
    /* Metal command buffers are single-shot: a resubmission must re-record
     * by replaying the enqueued commands (see rerecord_cmd_buffer). */
    bool submitted;
+   /* How many secondaries deep the commands being replayed are */
+   uint32_t nesting_level;
 
    struct {
       struct {

@@ -871,7 +871,7 @@ kk_get_device_properties(
       .maxMultiDrawCount = UINT32_MAX,
 
       /* VK_EXT_nested_command_buffer */
-      .maxCommandBufferNestingLevel = UINT32_MAX,
+      .maxCommandBufferNestingLevel = KK_MAX_CMD_BUFFER_NESTING,
 
       /* VK_EXT_pipeline_robustness */
       .defaultRobustnessStorageBuffers =
