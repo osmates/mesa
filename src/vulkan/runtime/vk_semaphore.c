@@ -325,6 +325,13 @@ vk_common_GetSemaphoreCounterValue(VkDevice _device,
    if (vk_device_is_lost(device))
       return VK_ERROR_DEVICE_LOST;
 
+   /* Only a timeline has a value to read */
+   if (semaphore->type != VK_SEMAPHORE_TYPE_TIMELINE) {
+      *pValue = 0;
+      return vk_errorf(semaphore, VK_ERROR_VALIDATION_FAILED,
+                       "Semaphore is not a timeline");
+   }
+
    struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
    return vk_sync_get_value(device, sync, pValue);
 }
