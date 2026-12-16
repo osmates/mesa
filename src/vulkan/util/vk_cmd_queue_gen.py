@@ -258,6 +258,9 @@ static inline void
 enqueue_pipeline_layout(struct vk_cmd_queue *queue, VkPipelineLayout layout)
 {
    VK_FROM_HANDLE(vk_pipeline_layout, vklayout, layout);
+   if (vklayout == NULL)
+      return;
+
    vk_pipeline_layout_ref(vklayout);
    util_dynarray_append(&queue->pipeline_layouts, vklayout);
 }
@@ -266,6 +269,9 @@ static void
 enqueue_descriptor_layout(struct vk_cmd_queue *queue, VkDescriptorSetLayout layout)
 {
    VK_FROM_HANDLE(vk_descriptor_set_layout, vklayout, layout);
+   if (vklayout == NULL)
+      return;
+
    vk_descriptor_set_layout_ref(vklayout);
    util_dynarray_append(&queue->set_layouts, vklayout);
 }
