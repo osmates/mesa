@@ -617,9 +617,11 @@ vk_common_CreateRenderPass2(VkDevice _device,
                                        ds_resolve->pDepthStencilResolveAttachment,
                                        pCreateInfo->pAttachments,
                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-            vk_subpass_attachment_link_resolve(subpass->depth_stencil_attachment,
-                                               subpass->depth_stencil_resolve_attachment,
-                                               pCreateInfo);
+            if (subpass->depth_stencil_attachment) {
+               vk_subpass_attachment_link_resolve(subpass->depth_stencil_attachment,
+                                                  subpass->depth_stencil_resolve_attachment,
+                                                  pCreateInfo);
+            }
          }
          if (subpass->depth_stencil_resolve_attachment ||
              (mrtss && subpass->depth_stencil_attachment)) {
