@@ -789,6 +789,12 @@ kk_bind_sparse_buffer(struct kk_bind_batch *b,
    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
    VkResult result = VK_SUCCESS;
 
+   if (!(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
+      vk_loge(VK_LOG_OBJS(&buffer->vk.base),
+              "Sparse bind of a buffer that is not sparse is dropped");
+      return VK_SUCCESS;
+   }
+
    for (uint32_t i = 0; i < info->bindCount; i++) {
       const VkSparseMemoryBind *bind = &info->pBinds[i];
       if (bind->size == 0)
@@ -830,6 +836,12 @@ kk_bind_sparse_image_opaque(struct kk_bind_batch *b,
    VK_FROM_HANDLE(kk_image, image, info->image);
    struct kk_image_plane *plane = &image->planes[0];
    VkResult result = VK_SUCCESS;
+
+   if (!(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
+      vk_loge(VK_LOG_OBJS(&image->vk.base),
+              "Sparse bind of an image that is not sparse is dropped");
+      return VK_SUCCESS;
+   }
 
    for (uint32_t i = 0; i < info->bindCount; i++) {
       const VkSparseMemoryBind *bind = &info->pBinds[i];
