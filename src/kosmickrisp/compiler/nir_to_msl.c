@@ -257,6 +257,23 @@ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
       alu_src_to_msl(ctx, instr, 1);                                           \
    } while (0)
 
+/* NIR shifts use the low log2(bit size) bits of the count. MSL promotes 8 and
+ * 16-bit values to int and uses the low 5 bits, so mask the count for them. */
+static void
+alu_shift_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+                 const char *op)
+{
+   if (instr->def.bit_size >= 32) {
+      ALU_BINOP(op);
+      return;
+   }
+
+   alu_src_to_msl(ctx, instr, 0);
+   P(ctx, " %s (", op);
+   alu_src_to_msl(ctx, instr, 1);
+   P(ctx, " & %u)", instr->def.bit_size - 1);
+}
+
 static bool
 alu_has_const_src(const nir_alu_instr *instr, unsigned count)
 {
@@ -324,11 +341,11 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
       ALU_BINOP("%");
       break;
    case nir_op_ishl:
-      ALU_BINOP("<<");
+      alu_shift_to_msl(ctx, instr, "<<");
       break;
    case nir_op_ishr:
    case nir_op_ushr:
-      ALU_BINOP(">>");
+      alu_shift_to_msl(ctx, instr, ">>");
       break;
    case nir_op_ige:
    case nir_op_uge:
