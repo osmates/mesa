@@ -60,6 +60,9 @@ void
 vtn_asm_handle_prepass_instruction(struct vtn_builder *b, SpvOp opcode,
                                    const uint32_t *w, unsigned count)
 {
+   vtn_fail_if(b->options->environment != NIR_SPIRV_OPENCL,
+               "Only OpenCL supports inline assembly");
+
    if (opcode == SpvOpAsmTargetINTEL) {
       /* I don't think much interesting we can do with this now?  spirv-translator
        * gives us a target triplet like "spirv64-unknown-unknown", and there does

@@ -6408,8 +6408,11 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
       vtn_handle_variables(b, opcode, w, count);
       break;
 
-   case SpvOpFunctionCall:
    case SpvOpAsmCallINTEL:
+      vtn_fail_if(b->options->environment != NIR_SPIRV_OPENCL,
+                  "Only OpenCL supports inline assembly");
+      FALLTHROUGH;
+   case SpvOpFunctionCall:
       vtn_handle_function_call(b, opcode, w, count);
       break;
 
